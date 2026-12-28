@@ -430,6 +430,12 @@ app/src/main/assets/share/index.html   page servie au navigateur du PC
 app/src/test/…/MultipartReaderTest.kt  tests JVM du lecteur multipart
 ```
 
+## Licence
+
+**Logiciel propriétaire, tous droits réservés** : voir [LICENSE](LICENSE). L'utilisation personnelle et
+gratuite des versions publiées est autorisée ; modifier, redistribuer ou vendre l'application ou son code
+demande l'accord écrit de l'auteur. Les composants tiers gardent leurs licences : [NOTICE.md](NOTICE.md).
+
 ## Nouveautés de la 2.6.2
 
 - **Copier et déplacer** : barre de progression en octets, vitesse, fichiers restants et
