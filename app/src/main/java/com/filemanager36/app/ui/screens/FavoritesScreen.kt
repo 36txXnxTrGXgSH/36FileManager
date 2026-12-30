@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
@@ -43,16 +42,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.filemanager36.app.data.SortField
 import com.filemanager36.app.ui.FmViewModel
 import com.filemanager36.app.ui.components.EmptyState
 import com.filemanager36.app.ui.components.FilePreviewIcon
 import com.filemanager36.app.ui.components.SectionTitle
+import com.filemanager36.app.ui.components.SortMenuItems
+import com.filemanager36.app.ui.components.starColor
+import com.filemanager36.app.ui.components.titleBarHeight
 import com.filemanager36.app.util.Formatters
 import com.filemanager36.app.util.ShareUtil
 import java.io.File
@@ -77,6 +77,7 @@ fun FavoritesScreen(vm: FmViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
+                expandedHeight = titleBarHeight(),
                 navigationIcon = {
                     IconButton(onClick = { vm.goHome() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour")
@@ -88,7 +89,9 @@ fun FavoritesScreen(vm: FmViewModel) {
                         Text(
                             "${folders.size} dossier(s) · ${files.size} fichier(s)",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 },
@@ -96,19 +99,7 @@ fun FavoritesScreen(vm: FmViewModel) {
                     Box {
                         IconButton(onClick = { sortOpen = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Trier") }
                         DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
-                            SortField.entries.forEach { f ->
-                                DropdownMenuItem(
-                                    text = { Text(f.label) },
-                                    leadingIcon = {
-                                        if (vm.sortField == f) Icon(Icons.Filled.Check, null)
-                                        else Spacer(Modifier.size(24.dp))
-                                    },
-                                    trailingIcon = {
-                                        if (vm.sortField == f) Text(if (vm.sortAscending) "↑" else "↓")
-                                    },
-                                    onClick = { vm.setSort(f); sortOpen = false }
-                                )
-                            }
+                            SortMenuItems(vm) { sortOpen = false }
                         }
                     }
                     Box {
@@ -174,14 +165,14 @@ private fun FavoriteRow(
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        FilePreviewIcon(file, fav.isDirectory, vm.showThumbnails)
+        FilePreviewIcon(file, fav.isDirectory, vm.showThumbnails, stamp = stat?.lastModified ?: 0L)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     if (exists) Icons.Filled.Star else Icons.Filled.Warning,
                     null,
-                    tint = if (exists) Color(0xFFF5B301) else MaterialTheme.colorScheme.error,
+                    tint = if (exists) starColor() else MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(13.dp)
                 )
                 Spacer(Modifier.width(5.dp))

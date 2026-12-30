@@ -4,9 +4,11 @@ import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import android.net.Uri
 import com.filemanager36.app.data.Clipboard
@@ -78,7 +80,25 @@ private const val SEARCH_DEBOUNCE_MS = 350L
 /** Reprise d'une extraction interrompue déjà examinée dans ce processus ? Voir recoverInterruptedExtraction. */
 @Volatile private var extractionRecoveryDone = false
 
-class FmViewModel(app: Application) : AndroidViewModel(app) {
+/** Temps passé hors de l'application au bout duquel le coffre se referme. */
+private const val VAULT_LOCK_DELAY = 60_000L
+
+/**
+ * Copie en clair d'un fichier du coffre ouvert dans une autre application : gardée le temps d'un
+ * film. Effacée au verrouillage, elle arrêtait la vidéo à la première avance rapide.
+ */
+private const val VAULT_COPY_DELAY = 3 * 3600_000L
+
+/** Âge au-delà duquel une catégorie est analysée de nouveau à l'ouverture. */
+private const val SCAN_MAX_AGE = 2 * 60_000L
+
+private const val SAVED_FOLDER = "dossier"
+
+class FmViewModel @JvmOverloads constructor(
+    app: Application,
+    /** Ce qu'Android rend quand il a fermé l'application pour libérer de la mémoire : le dossier ouvert. */
+    private val saved: SavedStateHandle = SavedStateHandle()
+) : AndroidViewModel(app) {
 
     private val ctx: Context get() = getApplication()
     val prefs = Prefs(app)
@@ -105,10 +125,14 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     var servers by mutableStateOf<List<SmbServer>>(emptyList())
         private set
 
-    var progress by mutableStateOf<OpProgress?>(null)
-        private set
+    /** Opération en cours et bandeau : voir [Operation], qui survit à la fermeture de l'écran. */
+    var progress: OpProgress?
+        get() = Operation.progress
+        private set(v) { Operation.progress = v }
 
-    var message by mutableStateOf<String?>(null)
+    var message: String?
+        get() = Operation.message
+        set(v) { Operation.message = v }
 
     var detailsTarget by mutableStateOf<FileDetails?>(null)
         private set
@@ -140,6 +164,16 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var loading by mutableStateOf(false)
         private set
+    /** Pourquoi le dossier ouvert ne montre rien, quand il n'est pas réellement vide. */
+    var folderProblem by mutableStateOf<String?>(null)
+        private set
+    /** Dossier et tri dont [entries] montre réellement le contenu : change en même temps, jamais avant. */
+    var listedKey by mutableStateOf("")
+        private set
+    /** Élément à amener à l'écran dès que son dossier est affiché. */
+    var revealPath by mutableStateOf<String?>(null)
+        private set
+    val positions = ScrollPositions()
     var selected by mutableStateOf<Set<String>>(emptySet())
         private set
     var clipboard by mutableStateOf(Clipboard())
@@ -148,6 +182,9 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     var searchActive by mutableStateOf(false)
 
     val selectionMode: Boolean get() = selected.isNotEmpty()
+
+    /** Le bouton « Coller » est affiché ; les messages lui laissent sa place. */
+    val pasteOffered: Boolean get() = screen == Screen.BROWSER && !clipboard.isEmpty && !selectionMode
 
     val visibleEntries: List<FileItem>
         get() = if (searchQuery.isBlank()) entries
@@ -210,6 +247,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     /** Incrémenté à chaque connexion ou déconnexion : invalide les réponses tardives. */
     private var smbGeneration = 0
     private var smbJob: Job? = null
+    /** Dossier dont [smbEntries] montre réellement le contenu. */
+    private var smbListedPlace = ""
 
     private fun syncSmbFlags() {
         smbSessionOpen = smb.isSessionOpen
@@ -246,27 +285,27 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // derivedStateOf : trier des dizaines de milliers de fichiers à chaque recomposition
-    // bloquerait le fil principal à chaque frappe dans la recherche.
+    // bloquerait le fil principal.
+    /** Contenu trié de la catégorie ouverte, avant le filtre : il ne dépend pas de ce qu'on y tape. */
+    private val categorySorted: List<FileItem> by derivedStateOf {
+        MediaRepository.sort(categoryPool(), sortField, sortAscending)
+    }
+
     /** Contenu de la catégorie ouverte, trié et filtré par la recherche. */
     val categoryEntries: List<FileItem> by derivedStateOf {
-        // On filtre avant de trier : le tri porte alors sur bien moins d'éléments.
-        val pool = categoryPool()
-        val filtered = if (searchQuery.isBlank()) pool
-        else pool.filter { it.name.contains(searchQuery, ignoreCase = true) }
-        MediaRepository.sort(filtered, sortField, sortAscending)
+        if (searchQuery.isBlank()) categorySorted
+        else categorySorted.filter { it.name.contains(searchQuery, ignoreCase = true) }
+    }
+
+    private val categorySortedFolders: List<CategoryFolder> by derivedStateOf {
+        MediaRepository.foldersOf(categoryCache[categoryInUse].orEmpty(), sortField, sortAscending)
     }
 
     /** Dossiers de la catégorie ouverte, en mode « par dossier ». */
     val categoryFolders: List<CategoryFolder> by derivedStateOf {
-        val cat = categoryInUse
-        if (cat == null || !categoryGrouped) emptyList()
-        else {
-            val folders = MediaRepository.foldersOf(
-                categoryCache[cat].orEmpty(), sortField, sortAscending
-            )
-            if (searchQuery.isBlank()) folders
-            else folders.filter { it.name.contains(searchQuery, ignoreCase = true) }
-        }
+        if (!categoryGrouped) emptyList()
+        else if (searchQuery.isBlank()) categorySortedFolders
+        else categorySortedFolders.filter { it.name.contains(searchQuery, ignoreCase = true) }
     }
 
     fun categoryCount(cat: MediaCategory): Int = categoryCache[cat]?.size ?: 0
@@ -280,6 +319,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openCategoryFolder(folder: CategoryFolder) {
         categoryFolder = folder.path
+        positions.forget("cat|$categoryInUse|${folder.path}|")
         clearSelection()
         searchQuery = ""
         searchActive = false
@@ -299,7 +339,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     var viewerItems by mutableStateOf<List<FileItem>>(emptyList())
         private set
-    var viewerIndex by mutableStateOf(0)
+    var viewerIndex by mutableIntStateOf(0)
         private set
     var viewerOpen by mutableStateOf(false)
         private set
@@ -328,9 +368,6 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         viewerIndex = 0
     }
 
-    val viewerCurrent: FileItem?
-        get() = viewerItems.getOrNull(viewerIndex)
-
     // ------------------------------------------------------------------
     // Espaces cloud (Google Drive, OneDrive… via le système de documents)
     // ------------------------------------------------------------------
@@ -351,20 +388,6 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var cloudError by mutableStateOf<String?>(null)
 
-    init {
-        favorites = prefs.loadFavorites()
-        servers = prefs.loadServers()
-        cloudRoots = prefs.loadCloudRoots()
-        refreshFavoriteStats()
-        vaultConfigured = vault.isConfigured
-        refreshAccess()
-        // ATTENTION : ne rien ajouter ici qui touche l'état du partage réseau.
-        // Ses propriétés sont déclarées bien plus bas, et Kotlin exécute initialiseurs
-        // et blocs init dans l'ordre du source : elles n'existent pas encore ici. Le
-        // branchement du partage se fait dans un second bloc init, en toute fin de
-        // classe — voir son commentaire.
-    }
-
     // ==================================================================
     // Permissions / accueil
     // ==================================================================
@@ -382,7 +405,14 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         refreshDownloads()
     }
 
+    /** Au retour dans l'application, ou quand un support apparaît ou disparaît : le disque a pu changer. */
+    fun refreshFromDisk() {
+        refreshAccess()
+        if (screen == Screen.BROWSER || screen == Screen.CATEGORY || screen == Screen.FAVORITES) refreshCurrentView()
+    }
+
     fun goHome() {
+        saved.remove<String>(SAVED_FOLDER)
         screen = Screen.HOME
         searchEntryPath = null
         clearSelection()
@@ -415,7 +445,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         )
 
     /** Éléments visibles dans Téléchargements ; -1 tant que le comptage n'a pas eu lieu. */
-    var downloadsCount by mutableStateOf(-1)
+    var downloadsCount by mutableIntStateOf(-1)
         private set
 
     fun refreshDownloads() {
@@ -488,6 +518,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         searchResults = emptyList()
         searchOutcome = null
         clearSelection()
+        positions.forget("rech|")
         screen = Screen.SEARCH
         runSearch(immediate = true)
     }
@@ -507,7 +538,13 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     fun closeSearch() {
         searchJob?.cancel()
         searchRunning = false
-        screen = searchReturn
+        // Un résultat ouvert entre-temps a changé de dossier : on revient à celui du départ.
+        val origin = searchOrigin
+        if (searchReturn == Screen.BROWSER && origin != null && origin != currentPath) openPath(origin, back = true)
+        // Et non un simple changement d'écran : il faut aussi oublier le dossier du résultat, où
+        // l'application rouvrait après avoir été fermée par Android.
+        else if (searchReturn == Screen.HOME) goHome()
+        else screen = searchReturn
     }
 
     /** Ouvre le dossier qui contient [item], avec l'élément déjà sélectionné. */
@@ -518,7 +555,11 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         // openPath vide la sélection : on la pose ensuite, pour que l'élément cherché
         // saute aux yeux au milieu de son dossier.
         selected = setOf(item.path)
+        revealPath = item.path
     }
+
+    /** L'élément cherché est à l'écran, ou n'est plus dans son dossier. */
+    fun revealed() { revealPath = null }
 
     /** Ouvre un dossier trouvé par la recherche, en gardant le chemin du retour. */
     fun openSearchFolder(item: FileItem) {
@@ -575,52 +616,69 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     // Navigation locale
     // ==================================================================
 
-    fun openPath(path: String) {
+    /** @param back retour à un dossier déjà parcouru : sa liste reprend où on l'avait laissée. */
+    fun openPath(path: String, back: Boolean = currentPath.startsWith("$path/")) {
+        if (!back) positions.forget("$path|")
+        saved[SAVED_FOLDER] = path
         currentPath = path
         screen = Screen.BROWSER
         clearSelection()
+        revealPath = null
         searchQuery = ""
         searchActive = false
         reload()
     }
 
     private var listJob: Job? = null
+    /** Dossier dont [entries] montre réellement le contenu. */
+    private var listedPath: String? = null
 
     fun reload() {
-        val dir = File(currentPath)
-        if (!dir.isDirectory) return
+        val requested = currentPath
+        if (requested.isBlank()) return
         // Un listage lent ne doit jamais écraser le contenu d'un dossier ouvert depuis.
         listJob?.cancel()
-        loading = true
+        // Même dossier relu : la liste reste en place, avec sa position. Autre dossier : l'ancienne
+        // liste part tout de suite, « Tout sélectionner » viserait sinon les fichiers du précédent.
+        if (requested != listedPath) { loading = true; entries = emptyList() }
+        val key = "$requested|$sortField|$sortAscending|$foldersFirst"
         listJob = viewModelScope.launch {
-            val requested = dir.absolutePath
-            val list = withContext(Dispatchers.IO) {
-                StorageRepo.list(dir, showHidden, sortField, sortAscending, foldersFirst)
+            val dir = File(requested)
+            val (list, problem) = withContext(Dispatchers.IO) {
+                val items = StorageRepo.list(dir, showHidden, sortField, sortAscending, foldersFirst)
+                items to when {
+                    items != null -> null
+                    dir.isDirectory -> "Android n'autorise aucune application à lire ce dossier."
+                    else -> "Dossier supprimé, ou support retiré."
+                }
             }
-            if (requested == currentPath) {
-                entries = list
-                loading = false
+            if (requested != currentPath) return@launch
+            entries = list.orEmpty()
+            folderProblem = problem
+            listedPath = requested
+            listedKey = key
+            loading = false
+            // Cherché, mais absent de la liste toute fraîche : inutile de l'attendre encore.
+            if (entries.none { it.path == revealPath }) revealPath = null
+            // Un fichier disparu, ou masqué depuis, ne reste pas coché sans se voir.
+            if (selected.isNotEmpty() && screen == Screen.BROWSER) {
+                val present = entries.mapTo(HashSet()) { it.path }
+                selected = selected.filterTo(HashSet()) { it in present }
             }
         }
     }
 
-    fun navigateUp(): Boolean {
-        if (selectionMode) { clearSelection(); return true }
-        if (searchActive) { searchActive = false; searchQuery = ""; return true }
+    fun navigateUp() {
+        if (selectionMode) { clearSelection(); return }
+        if (searchActive) { searchActive = false; searchQuery = ""; return }
         if (searchEntryPath != null && currentPath == searchEntryPath) {
             searchEntryPath = null
             screen = Screen.SEARCH
-            return true
+            return
         }
         val parent = File(currentPath).parentFile
         val isVolumeRoot = volumes.any { it.path == currentPath }
-        return if (!isVolumeRoot && parent != null && parent.absolutePath != "/") {
-            openPath(parent.absolutePath)
-            true
-        } else {
-            goHome()
-            true
-        }
+        if (!isVolumeRoot && parent != null && parent.absolutePath != "/") openPath(parent.absolutePath) else goHome()
     }
 
     // ==================================================================
@@ -637,8 +695,6 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearSelection() { selected = emptySet() }
-
-    fun selectedFiles(): List<File> = selected.map { File(it) }.filter { it.exists() }
 
     // ==================================================================
     // Réglages
@@ -682,14 +738,21 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     fun copySelection() {
         clipboard = Clipboard(selected.toList(), isMove = false)
-        message = "${selected.size} élément(s) copié(s)"
+        message = "${selected.size} élément(s) à coller : ouvrez la destination"
         clearSelection()
     }
 
     fun cutSelection() {
         clipboard = Clipboard(selected.toList(), isMove = true)
-        message = "${selected.size} élément(s) prêt(s) à être déplacé(s)"
+        message = "${selected.size} élément(s) à déplacer : ouvrez la destination"
         clearSelection()
+    }
+
+    /** « Copier vers… » et « Déplacer vers… » : la destination est déjà choisie. */
+    fun transferSelection(destination: String, move: Boolean) {
+        clipboard = Clipboard(selected.toList(), move)
+        clearSelection()
+        paste(destination)
     }
 
     fun clearClipboard() {
@@ -708,6 +771,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         runByteOperation(title) { report, cancelled ->
             val out = TreeCopier.run(cb.paths.map { File(it) }, dest, cb.isMove, cancelRequest = cancelled) { p ->
                 when (p.phase) {
+                    TreeCopier.Phase.RENAME ->
+                        report("${Formatters.count(p.filesDone)} élément(s) déplacé(s) sur ${Formatters.count(p.filesTotal)}", 0, 0)
                     TreeCopier.Phase.INVENTORY ->
                         report("Inventaire : ${Formatters.count(p.filesTotal)} éléments", 0, 0)
                     TreeCopier.Phase.COPY -> {
@@ -727,10 +792,23 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (out.cancelled) {
-                // Le presse-papiers reste : on peut relancer.
+                // On peut relancer, avec ce qui reste à déplacer. Copie complète : recoller les
+                // originaux restants en ferait un second exemplaire.
+                clipboard = when {
+                    out.cancelledDuringCleanup -> Clipboard()
+                    cb.isMove -> cb.copy(paths = cb.paths.filter { File(it).exists() })
+                    else -> cb
+                }
                 message = when {
+                    // « La copie est complète » ferait effacer à la main l'original d'un film refusé.
+                    out.cancelledDuringCleanup && out.failed.isNotEmpty() ->
+                        "Déplacement interrompu. Gardez les originaux restants, tout n'a pas été copié : ${out.failed.first()}"
                     out.cancelledDuringCleanup ->
                         "Déplacement interrompu : la copie est complète, une partie des originaux est restée en place"
+                    out.leftBehind.isNotEmpty() ->
+                        "Déplacement annulé : vos originaux n'ont pas bougé. « ${out.leftBehind.first()} » reste à l'arrivée, avec des fichiers ajoutés entre-temps"
+                    cb.isMove && out.succeeded > 0 ->
+                        "Déplacement interrompu : ${out.succeeded} élément(s) déjà déplacé(s), les autres n'ont pas bougé"
                     cb.isMove -> "Déplacement annulé : rien n'a bougé"
                     else -> "Copie interrompue : ${Formatters.count(out.filesCopied)} fichier(s) copié(s) sur ${Formatters.count(out.filesTotal)}"
                 }
@@ -742,15 +820,18 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteSelection() {
-        val files = selectedFiles()
-        if (files.isEmpty()) return
+        val paths = selected.toList()
+        if (paths.isEmpty()) return
         // Service de premier plan, comme l'extraction : un dossier de 80 000 éléments
         // prend quelques minutes, écran éteint compris, et doit pouvoir s'interrompre.
         runByteOperation("Suppression", items = true) { report, cancelled ->
+            // Ici et non avant : interroger le disque pour 15 000 photos figeait l'écran 5 secondes.
+            val files = paths.map { File(it) }.filter { it.exists() }
             val out = TreeDeleter.delete(files, cancelled) { name, done, total ->
                 report(name, done.toLong(), total.toLong())
             }
-            val failed = out.remaining.map { it.name }
+            val why = FileOperations.readOnlyReason(out.remaining.firstOrNull()?.parentFile)
+            val failed = out.remaining.map { if (why == null) it.name else "${it.name}. $why" }
             if (out.cancelled) {
                 message = "Suppression interrompue : ${out.deleted} élément(s) supprimé(s) sur ${out.total}"
             } else {
@@ -762,7 +843,18 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     fun rename(path: String, newName: String) {
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) { FileOperations.rename(File(path), newName) }
-            res.onSuccess { renamed -> replaceInCategoryCache(path, renamed) }
+            res.onSuccess { renamed ->
+                replaceInCategoryCache(path, renamed)
+                // Les raccourcis suivent, celui de l'élément comme ceux de ce qu'il contient.
+                favorites = favorites.map {
+                    when {
+                        it.path == path -> it.copy(path = renamed.absolutePath, name = renamed.name)
+                        it.path.startsWith("$path/") -> it.copy(path = renamed.absolutePath + it.path.removePrefix(path))
+                        else -> it
+                    }
+                }
+                prefs.saveFavorites(favorites)
+            }
             message = res.fold({ "Renommé en « ${it.name} »" }, { it.message ?: "Renommage impossible" })
             clearSelection()
             refreshCurrentView()
@@ -789,13 +881,18 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun compressSelection(archiveName: String) {
-        val files = selectedFiles()
-        if (files.isEmpty()) return
+        val paths = selected.toList()
+        if (paths.isEmpty()) return
         val name = if (archiveName.endsWith(".zip", true)) archiveName else "$archiveName.zip"
-        val dest = FileOperations.uniqueTarget(File(currentPath), name)
-        runOperation("Compression") { report ->
-            val res = FileOperations.zip(files, dest) { n, d, t -> report(n, d, t) }
-            message = res.fold({ "Archive « ${it.name} » créée" }, { "Compression impossible : ${it.message}" })
+        val dir = File(currentPath)
+        runByteOperation("Compression", items = true) { report, cancelled ->
+            val files = paths.map { File(it) }.filter { it.exists() }
+            val dest = FileOperations.uniqueTarget(dir, name)
+            val res = FileOperations.zip(files, dest, cancelled) { n, d, t -> report(n, d.toLong(), t.toLong()) }
+            message = res.fold(
+                { "Archive « ${it.name} » créée" },
+                { if (it is FileOperations.ZipCancelled) "Compression annulée" else "Compression impossible : ${it.message}" }
+            )
         }
     }
 
@@ -805,31 +902,40 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
      * passe par archive au milieu d'un lot ; la toucher seule l'ouvre avec la question.
      */
     fun extractSelection(destination: File? = null) {
-        val files = selectedFiles().filter { it.isFile && Archives.isArchiveName(it.name) }
-        if (files.isEmpty()) { message = "Sélectionnez une archive (zip, 7z, rar, tar…)"; return }
+        val paths = selected.filter { Archives.isArchiveName(it.substringAfterLast('/')) }
+        val noArchive = "Sélectionnez une archive (zip, 7z, rar, tar…)"
+        if (paths.isEmpty()) { message = noArchive; return }
         val parent = destination ?: File(currentPath)
         runByteOperation("Extraction") { report, cancelled ->
+            // Tous les volumes d'une même archive cochés : une seule extraction, pas une par volume.
+            val files = paths.map { File(it) }.filter { it.isFile }.distinctBy { Archives.firstVolume(it).path }
+            if (files.isEmpty()) { message = noArchive; return@runByteOperation }
             var ok = 0
+            var links = 0
             val problems = mutableListOf<String>()
             for (f in files) {
                 if (cancelled()) break
                 try {
-                    Archives.extract(
+                    links += Archives.extract(
                         f, parent, null, isCancelled = cancelled,
                         onOutputCreated = { prefs.extractionEnCours = it.absolutePath }
-                    ) { n, d, t -> report(n, d, t) }
+                    ) { n, d, t -> report(n, d, t) }.skipped
                     ok++
                 } catch (e: ArchiveCancelled) {
                     throw e
                 } catch (e: Exception) {
                     problems += "${f.name} : ${Archives.describe(e)}"
+                } finally {
+                    // Finie ou rangée. Sinon, l'application tuée pendant l'archive suivante, son
+                    // dossier pourtant complet passerait pour un reste au prochain lancement.
+                    prefs.extractionEnCours = null
                 }
             }
             message = when {
                 problems.isEmpty() -> if (ok == 1) "Archive extraite" else "$ok archives extraites"
                 ok == 0 -> problems.first()
                 else -> "$ok extraite(s) · ${problems.size} en échec — ${problems.first()}"
-            }
+            } + if (links > 0) " · $links lien(s) ignoré(s)" else ""
             // « Extraire vers… » : on emmène l'utilisateur là où sont ses fichiers.
             if (destination != null && ok > 0) withContext(Dispatchers.Main) { openPath(parent.absolutePath) }
         }
@@ -897,21 +1003,36 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun shareSelection(context: Context) {
-        val files = selectedFiles()
-        if (files.isEmpty()) return
-        val folders = files.filter { it.isDirectory }
-        if (folders.isEmpty()) {
-            ShareUtil.share(context, files)
-            clearSelection()
-            return
+        val paths = selected.toList()
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val (files, folder) = withContext(Dispatchers.IO) {
+                paths.map { File(it) }.filter { it.exists() }.let { l -> l to l.any { it.isDirectory } }
+            }
+            if (folder) shareAsZip(context, files) else {
+                ShareUtil.share(context, files)
+                clearSelection()
+            }
         }
-        // Un dossier ne peut pas être partagé tel quel : on le compresse d'abord.
-        runOperation("Préparation du partage") { report ->
+    }
+
+    /** Un dossier ne peut pas être partagé tel quel : on le compresse d'abord. */
+    private fun shareAsZip(context: Context, files: List<File>) {
+        runByteOperation("Préparation du partage", items = true) { report, cancelled ->
             val cacheDir = File(context.cacheDir, "share").apply { mkdirs() }
+            // Les archives des partages précédents, que rien n'effaçait : dix partages d'un
+            // dossier de 1 Go laissaient 10 Go. Un jour de délai : l'application qui reçoit
+            // peut lire tard.
+            cacheDir.listFiles()
+                ?.filter { System.currentTimeMillis() - it.lastModified() > 24L * 3600 * 1000 }
+                ?.forEach { it.delete() }
             val zipName = if (files.size == 1) "${files.first().name}.zip" else "partage.zip"
             val zip = FileOperations.uniqueTarget(cacheDir, zipName)
-            FileOperations.zip(files, zip) { n, d, t -> report(n, d, t) }
-            withContext(Dispatchers.Main) { ShareUtil.share(context, listOf(zip)) }
+            val res = FileOperations.zip(files, zip, cancelled) { n, d, t -> report(n, d.toLong(), t.toLong()) }
+            // Le résultat était ignoré : une archive incomplète partait chez le destinataire.
+            res.onFailure {
+                message = if (it is FileOperations.ZipCancelled) "Partage annulé" else "Partage impossible : ${it.message}"
+            }.onSuccess { withContext(Dispatchers.Main) { ShareUtil.share(context, listOf(it)) } }
         }
     }
 
@@ -1022,14 +1143,20 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addSelectionToFavorites() {
-        val add = selectedFiles().filterNot { isFavorite(it.absolutePath) }.map {
-            FavoriteEntry(it.absolutePath, it.name, it.isDirectory, System.currentTimeMillis())
-        }
-        favorites = favorites + add
-        prefs.saveFavorites(favorites)
-        refreshFavoriteStats()
-        message = "${add.size} favori(s) ajouté(s)"
+        val paths = selected.toList()
         clearSelection()
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                paths.map { File(it) }.filter { it.exists() }
+                    .map { FavoriteEntry(it.absolutePath, it.name, it.isDirectory, System.currentTimeMillis()) }
+            }
+            val known = favorites.mapTo(HashSet()) { it.path }
+            val add = found.filterNot { it.path in known }
+            favorites = favorites + add
+            prefs.saveFavorites(favorites)
+            refreshFavoriteStats()
+            message = "${add.size} favori(s) ajouté(s)"
+        }
     }
 
     fun removeFavorite(path: String) {
@@ -1051,31 +1178,102 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     // ==================================================================
 
     fun reloadVault() {
-        vaultUnlocked = vault.isUnlocked
+        vaultUnlocked = vault.isUnlocked && !vaultClosing
         vaultConfigured = vault.isConfigured
-        vaultEntries = if (vault.isUnlocked) vault.loadIndex() else emptyList()
+        vaultEntries = if (vaultUnlocked) vault.loadIndex() else emptyList()
     }
 
-    fun setupVault(password: String, onDone: (Boolean) -> Unit) {
-        viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) { vault.setup(password.toCharArray()).isSuccess }
-            reloadVault()
-            if (ok) consumePendingImport()
-            message = if (ok) "Coffre-fort créé" else "Création impossible"
-            onDone(ok)
+    fun changeVaultCode(old: String, new: String, onDone: (String?) -> Unit) {
+        vaultWork {
+            val res = withContext(Dispatchers.IO) { vault.changePassword(old.toCharArray(), new.toCharArray()) }
+            if (res.isSuccess) message = "Code du coffre changé"
+            onDone(res.exceptionOrNull()?.message)
         }
     }
 
-    fun unlockVault(password: String, onDone: (Boolean) -> Unit) {
-        viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) { vault.unlockWithPassword(password.toCharArray()) }
-            reloadVault()
-            if (ok) consumePendingImport()
-            onDone(ok)
+    // ---- Verrouillage automatique ----
+    //
+    // Le coffre restait ouvert jusqu'à la fermeture de l'application, qu'Android peut garder
+    // des jours en mémoire. Il se referme après une minute hors de l'application : le temps
+    // d'aller coller un texte ou de regarder une photo, pas celui de prêter son téléphone.
+
+    private var vaultLockJob: Job? = null
+    private var hiddenSince = 0L
+
+    /** Fermé à l'écran, mais l'opération en cours a encore besoin de la clé : oubliée dès sa fin. */
+    private var vaultClosing = false
+
+    fun onAppHidden() {
+        // Noté même coffre fermé : on peut partir pendant le calcul de la clé, il s'ouvrira derrière.
+        hiddenSince = android.os.SystemClock.elapsedRealtime()
+        vaultLockJob?.cancel()
+        vaultLockJob = viewModelScope.launch {
+            delay(VAULT_LOCK_DELAY)
+            closeVaultAfterAbsence()
+            delay(VAULT_COPY_DELAY)
+            withContext(Dispatchers.IO) { vault.clearOpenCache() }
         }
+    }
+
+    fun onAppShown() {
+        vaultLockJob?.cancel()
+        vaultLockJob = null
+        // Android fige les applications en arrière-plan, minuteurs compris : le temps passé
+        // dehors est recompté au retour.
+        val away = android.os.SystemClock.elapsedRealtime() - hiddenSince
+        if (hiddenSince > 0 && away >= VAULT_LOCK_DELAY) {
+            closeVaultAfterAbsence()
+            viewModelScope.launch(Dispatchers.IO) { vault.clearOpenCache() }
+        }
+        hiddenSince = 0L
+    }
+
+    private fun closeVaultAfterAbsence() {
+        if (!vault.isUnlocked) return
+        vaultSelected = emptySet()
+        if (!operationRunning) { vault.lock(); reloadVault(); return }
+        vaultClosing = true
+        reloadVault()
+        viewModelScope.launch {
+            Operation.job?.join()
+            // Rouvert entre-temps avec le code : on n'y touche plus.
+            if (vaultClosing) { vaultClosing = false; vault.lock(); reloadVault() }
+        }
+    }
+
+    fun setupVault(password: String, onDone: (Boolean) -> Unit) = vaultWork {
+        if (vault.isConfigured) return@vaultWork
+        val ok = withContext(Dispatchers.IO) { vault.setup(password.toCharArray()).isSuccess }
+        reloadVault()
+        message = if (ok) "Coffre-fort créé" else "Création impossible"
+        if (ok) consumePendingImport()
+        onDone(ok)
+    }
+
+    fun unlockVault(password: String, onDone: (Boolean) -> Unit) = vaultWork {
+        val ok = withContext(Dispatchers.IO) { vault.unlockWithPassword(password.toCharArray()) }
+        if (ok) vaultClosing = false
+        reloadVault()
+        if (ok) consumePendingImport()
+        onDone(ok)
+    }
+
+    /**
+     * Le calcul de la clé dure un moment, sans rien montrer : on appuyait une seconde fois. À la
+     * création, ce second appui fabriquait une nouvelle clé, et ce qui venait d'être chiffré avec
+     * la première ne s'ouvrait plus jamais.
+     */
+    var vaultBusy by mutableStateOf(false)
+        private set
+
+    private fun vaultWork(block: suspend () -> Unit) {
+        if (vaultBusy) return
+        vaultBusy = true
+        viewModelScope.launch { try { block() } finally { vaultBusy = false } }
     }
 
     fun onVaultUnlockedByBiometrics() {
+        vaultClosing = false
         reloadVault()
         consumePendingImport()
     }
@@ -1087,8 +1285,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         }
         vault.lock()
         vault.clearOpenCache()
-        vaultUnlocked = false
-        vaultEntries = emptyList()
+        reloadVault()
         vaultSelected = emptySet()
     }
 
@@ -1125,11 +1322,14 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelPendingImport() { pendingVaultImport = emptyList() }
 
     private fun importToVault(paths: List<String>) {
-        runOperation("Chiffrement vers le coffre") { report ->
-            val res = vault.importFiles(paths.map { File(it) }) { n, d, t -> report(n, d, t) }
+        // Au premier plan et annulable, comme une copie : un film de 4 Go prend des minutes.
+        runByteOperation("Chiffrement vers le coffre") { report, cancelled ->
+            // Sans les noms : la notification s'affiche aussi sur l'écran verrouillé.
+            val res = vault.importFiles(paths.map { File(it) }, cancelled) { _, d, t -> report("", d, t) }
             reloadVault()
             reload()
-            resultMessage(res, "protégé(s)")
+            if (cancelled()) message = "Annulé : ${res.succeeded} élément(s) protégé(s), les autres n'ont pas bougé" + firstOf(res.failed)
+            else resultMessage(res, "protégé(s)")
         }
     }
 
@@ -1137,16 +1337,13 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         val ids = vaultSelected
         if (ids.isEmpty()) return
         val dest = File(destination)
-        runOperation("Restauration") { report ->
+        runByteOperation("Restauration depuis le coffre") { report, cancelled ->
             val list = vaultEntries.filter { ids.contains(it.id) }
-            list.forEachIndexed { i, entry ->
-                report(entry.name, i, list.size)
-                vault.exportEntry(entry, dest, removeFromVault = true)
-                    .onFailure { message = "Échec : ${entry.name}" }
-            }
+            val res = vault.restoreEntries(list, dest, cancelled) { _, d, t -> report("", d, t) }
             reloadVault()
             clearVaultSelection()
-            message = "${list.size} élément(s) restauré(s) dans ${dest.name}"
+            if (cancelled()) message = "Annulé : ${res.succeeded} élément(s) restauré(s), les autres sont restés dans le coffre" + firstOf(res.failed)
+            else resultMessage(res, "restauré(s) dans ${StorageRepo.labelOf(dest.path, volumes)}")
         }
     }
 
@@ -1162,17 +1359,36 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openVaultEntry(context: Context, entry: VaultEntry) {
-        viewModelScope.launch {
-            progress = OpProgress("Déchiffrement", entry.name, indeterminate = true)
-            val res = withContext(Dispatchers.IO) { vault.decryptToCache(entry) }
-            progress = null
-            res.fold({ ShareUtil.open(context, it) }, { message = "Ouverture impossible : ${it.message}" })
+        runByteOperation("Déchiffrement") { report, cancelled ->
+            var done = 0L
+            openCopy(context, cancelled) { vault.decryptToCache(entry, cancelled) { done += it; report("", done, entry.size) } }
         }
+    }
+
+    /**
+     * Fait une copie pour une autre application, puis l'ouvre. C'est une opération comme une autre :
+     * l'attente qui la précédait n'avait pas de bouton, et un film de 4 Go touché par erreur bloquait
+     * l'écran jusqu'au bout.
+     */
+    private suspend fun openCopy(context: Context, cancelled: () -> Boolean, copy: () -> Result<File>) {
+        val res = copy()
+        if (cancelled()) { res.onSuccess { it.delete() }; return }
+        res.fold(
+            { withContext(Dispatchers.Main) { ShareUtil.open(context, it) } },
+            { message = "Ouverture impossible : ${it.message}" }
+        )
     }
 
     // ==================================================================
     // Lecteurs réseau
     // ==================================================================
+
+    /** Enregistre puis se connecte : c'est ce que promet le bouton « Se connecter ». */
+    fun saveAndConnect(server: SmbServer) {
+        val s = if (server.id.isBlank()) server.copy(id = UUID.randomUUID().toString()) else server
+        saveServer(s, quiet = false)
+        connectServer(s)
+    }
 
     fun saveServer(server: SmbServer, quiet: Boolean = false) {
         val id = server.id.ifBlank { UUID.randomUUID().toString() }
@@ -1306,6 +1522,9 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Revient à la liste des partages sans fermer la session. */
     fun backToSmbShares() {
+        // Une lecture en cours laissait la roue tourner sans fin sur la liste des partages.
+        smbJob?.cancel()
+        smbLoading = false
         smbShareOpen = null
         smbEntries = emptyList()
         smbSelected = emptySet()
@@ -1323,6 +1542,11 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         if (!smb.isConnected) { syncSmbFlags(); return }
         val generation = smbGeneration
         val requested = smbPath
+        val place = smbPlace
+        // Dès maintenant, et pas à l'arrivée de la réponse : « Tout sélectionner » cochait, pendant
+        // l'attente, les noms du dossier précédent.
+        if (place != smbListedPlace) smbEntries = emptyList()
+        smbListedPlace = place
         smbLoading = true
         smbJob?.cancel()
         smbJob = viewModelScope.launch {
@@ -1331,15 +1555,23 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (generation != smbGeneration || requested != smbPath) return@launch
             smbLoading = false
-            res.fold({ smbEntries = it; smbError = null }, { message = friendlySmbError(it) })
+            res.fold({ smbEntries = it; smbError = null }, {
+                val why = if (it.message.orEmpty().contains("ACCESS_DENIED", ignoreCase = true))
+                    "Ce compte n'a pas accès à ce dossier." else friendlySmbError(it)
+                if (smbEntries.isEmpty()) smbError = why else message = why
+            })
         }
     }
 
     fun openSmbFolder(name: String) {
         smbPath = if (smbPath.isBlank()) name else "$smbPath\\$name"
+        positions.forget("$smbPlace|")
         smbSelected = emptySet()
         reloadSmb()
     }
+
+    /** Dossier distant ouvert, pour retenir la position de sa liste. */
+    val smbPlace: String get() = "smb|${smbServerInUse?.id}|$smbShareOpen|$smbPath"
 
     /** Remonte d'un cran : dossier → racine du partage → liste des partages → accueil. */
     fun smbUp(): Boolean {
@@ -1382,56 +1614,52 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Télécharge la sélection distante vers un dossier local. */
     fun downloadSmbSelection(destination: String) {
-        val names = smbSelected.toList()
-        if (names.isEmpty()) return
-        val dest = File(destination).apply { mkdirs() }
-        runOperation("Téléchargement depuis le lecteur réseau") { report ->
-            names.forEachIndexed { i, name ->
-                val item = smbEntries.firstOrNull { it.name == name } ?: return@forEachIndexed
-                report(name, i, names.size)
-                val remote = if (smbPath.isBlank()) name else "$smbPath\\$name"
-                smb.downloadRecursive(remote, item.isDirectory, dest) { n -> report(n, i, names.size) }
-                    .onFailure { message = "Échec : $name (${it.message})" }
-            }
-            clearSmbSelection()
-            message = "${names.size} élément(s) téléchargé(s) dans ${dest.name}"
+        val base = smbPath
+        val dest = File(destination)
+        transfer(
+            "Téléchargement depuis le lecteur réseau", selectedSmb(), "téléchargé(s) dans ${StorageRepo.labelOf(dest.path, volumes)}",
+            nameOf = { it.name }, after = ::clearSmbSelection, isFolder = { it.isDirectory }
+        ) { item, cancelled, onFile ->
+            dest.mkdirs()
+            smb.downloadRecursive(smbJoin(base, item.name), item.isDirectory, dest, cancelled, onFile)
         }
     }
+
+    private fun selectedSmb(): List<RemoteItem> = smbEntries.filter { it.name in smbSelected }
+
+    /**
+     * Le dossier est retenu au départ d'une opération, jamais relu en route : changer de dossier
+     * pendant une suppression faisait effacer la suite dans le dossier parent.
+     */
+    private fun smbJoin(base: String, name: String) = if (base.isBlank()) name else "$base\\$name"
 
     /** Envoie des fichiers locaux vers le dossier distant courant. */
     fun uploadToSmb(localPaths: List<String>) {
-        if (localPaths.isEmpty() || !smb.isConnected) return
-        runOperation("Envoi vers le lecteur réseau") { report ->
-            localPaths.forEachIndexed { i, p ->
-                val f = File(p)
-                report(f.name, i, localPaths.size)
-                smb.uploadRecursive(f, smbPath) { n -> report(n, i, localPaths.size) }
-                    .onFailure { message = "Échec : ${f.name} (${it.message})" }
-            }
-            reloadSmb()
-            message = "${localPaths.size} élément(s) envoyé(s)"
+        if (localPaths.isEmpty()) return
+        if (!smb.isConnected) {
+            syncSmbFlags()
+            message = "Lecteur réseau déconnecté : reconnectez-le, puis recommencez"
+            return
         }
+        val base = smbPath
+        transfer(
+            "Envoi vers le lecteur réseau", localPaths.map { File(it) }, "envoyé(s)",
+            nameOf = { it.name }, after = ::reloadSmb, isFolder = { it.isDirectory }
+        ) { file, cancelled, onFile -> smb.uploadRecursive(file, base, cancelled, onFile) }
     }
 
     fun deleteSmbSelection() {
-        val names = smbSelected.toList()
-        if (names.isEmpty()) return
-        runOperation("Suppression distante") { report ->
-            names.forEachIndexed { i, name ->
-                val item = smbEntries.firstOrNull { it.name == name } ?: return@forEachIndexed
-                report(name, i, names.size)
-                val remote = if (smbPath.isBlank()) name else "$smbPath\\$name"
-                smb.delete(remote, item.isDirectory).onFailure { message = "Échec : $name" }
-            }
-            clearSmbSelection()
-            reloadSmb()
-        }
+        val base = smbPath
+        transfer(
+            "Suppression distante", selectedSmb(), "supprimé(s)",
+            nameOf = { it.name }, after = { clearSmbSelection(); reloadSmb() }
+        ) { item, _, _ -> smb.delete(smbJoin(base, item.name), item.isDirectory) }
     }
 
     fun renameSmb(name: String, newName: String) {
         val item = smbEntries.firstOrNull { it.name == name } ?: return
+        val remote = smbJoin(smbPath, name)
         runOperation("Renommage distant") { _ ->
-            val remote = if (smbPath.isBlank()) name else "$smbPath\\$name"
             smb.rename(remote, newName, item.isDirectory)
                 .onSuccess { message = "Renommé en « $newName »" }
                 .onFailure { message = "Renommage impossible : ${it.message}" }
@@ -1441,8 +1669,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun createSmbFolder(name: String) {
+        val remote = smbJoin(smbPath, name)
         runOperation("Création du dossier distant") { _ ->
-            val remote = if (smbPath.isBlank()) name else "$smbPath\\$name"
             smb.mkdir(remote).onFailure { message = "Création impossible : ${it.message}" }
             reloadSmb()
         }
@@ -1499,8 +1727,10 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     /** Ouvre le dossier qui contient le favori, plutôt que le favori lui-même. */
     fun openFavoriteLocation(fav: FavoriteEntry) {
         val parent = File(fav.path).parentFile
-        if (parent != null && parent.isDirectory) openPath(parent.absolutePath)
-        else message = "Emplacement introuvable"
+        if (parent == null || !parent.isDirectory) { message = "Emplacement introuvable"; return }
+        openPath(parent.absolutePath)
+        selected = setOf(fav.path)
+        revealPath = fav.path
     }
 
     fun removeBrokenFavorites() {
@@ -1575,6 +1805,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private var cloudJob: Job? = null
+    private var cloudListedPlace = ""
 
     fun reloadCloud() {
         val root = cloudRootInUse ?: return
@@ -1582,6 +1813,10 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         // Même garde-fou que pour le stockage local : un listage lent ne doit pas
         // écraser le contenu d'un dossier ouvert entre-temps.
         cloudJob?.cancel()
+        // Et la liste du dossier quitté part tout de suite : « Tout sélectionner » puis « Supprimer »,
+        // touchés pendant l'attente, effaçaient son contenu.
+        if (cloudPlace != cloudListedPlace) { cloudEntries = emptyList(); cloudSelected = emptySet() }
+        cloudListedPlace = cloudPlace
         cloudLoading = true
         cloudJob = viewModelScope.launch {
             val requested = current.first
@@ -1601,9 +1836,12 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openCloudFolder(item: CloudItem) {
         cloudStack = cloudStack + (item.documentId to item.name)
+        positions.forget("$cloudPlace|")
         cloudSelected = emptySet()
         reloadCloud()
     }
+
+    val cloudPlace: String get() = "cloud|${cloudRootInUse?.id}|" + cloudStack.joinToString("/") { it.first }
 
     /** Remonte d'un cran ; renvoie faux si l'on était déjà à la racine. */
     fun cloudUp(): Boolean {
@@ -1631,9 +1869,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openCloudFile(context: Context, item: CloudItem) {
         val root = cloudRootInUse ?: return
-        viewModelScope.launch {
-            progress = OpProgress("Téléchargement", item.name, indeterminate = true)
-            val res = withContext(Dispatchers.IO) {
+        runByteOperation("Téléchargement") { report, cancelled ->
+            openCopy(context, cancelled) {
                 val base = File(context.cacheDir, "cloud_open").apply { mkdirs() }
                 // Chaque ouverture reçoit son propre sous-dossier : purger le dossier
                 // commun supprimerait le fichier qu'une autre application est en train
@@ -1641,10 +1878,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                 val cutoff = System.currentTimeMillis() - 10 * 60 * 1000
                 base.listFiles()?.forEach { if (it.lastModified() < cutoff) it.deleteRecursively() }
                 val dir = File(base, UUID.randomUUID().toString()).apply { mkdirs() }
-                cloud.downloadRecursive(Uri.parse(root.treeUri), item, dir)
+                cloud.downloadRecursive(Uri.parse(root.treeUri), item, dir, cancelled) { report(it, 0, 0) }
             }
-            progress = null
-            res.fold({ ShareUtil.open(context, it) }, { message = "Ouverture impossible : ${it.message}" })
         }
     }
 
@@ -1654,15 +1889,10 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         if (ids.isEmpty()) return
         val items = cloudEntries.filter { ids.contains(it.documentId) }
         val dest = File(destination)
-        runOperation("Téléchargement depuis le cloud") { report ->
-            items.forEachIndexed { i, item ->
-                report(item.name, i, items.size)
-                cloud.downloadRecursive(Uri.parse(root.treeUri), item, dest) { n -> report(n, i, items.size) }
-                    .onFailure { message = "Échec : ${item.name} (${it.message})" }
-            }
-            clearCloudSelection()
-            message = "${items.size} élément(s) récupéré(s) dans ${dest.name}"
-        }
+        transfer(
+            "Téléchargement depuis le cloud", items, "récupéré(s) dans ${StorageRepo.labelOf(dest.path, volumes)}",
+            nameOf = { it.name }, after = ::clearCloudSelection, isFolder = { it.isDirectory }
+        ) { item, cancelled, onFile -> cloud.downloadRecursive(Uri.parse(root.treeUri), item, dest, cancelled, onFile) }
     }
 
     /** Dossier cloud qui recevra un envoi, ou null si aucun espace n'est ouvert. */
@@ -1679,30 +1909,19 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                 message = "Espace cloud indisponible — reconnectez-le"
                 return
             }
-        if (localPaths.isEmpty()) return
-        runOperation("Envoi vers le cloud") { report ->
-            localPaths.forEachIndexed { i, p ->
-                val f = File(p)
-                report(f.name, i, localPaths.size)
-                cloud.uploadRecursive(Uri.parse(root.treeUri), parent, f) { n -> report(n, i, localPaths.size) }
-                    .onFailure { message = "Échec : ${f.name} (${it.message})" }
-            }
-            reloadCloud()
-            message = "${localPaths.size} élément(s) envoyé(s)"
-        }
+        transfer(
+            "Envoi vers le cloud", localPaths.map { File(it) }, "envoyé(s)",
+            nameOf = { it.name }, after = ::reloadCloud, isFolder = { it.isDirectory }
+        ) { file, cancelled, onFile -> cloud.uploadRecursive(Uri.parse(root.treeUri), parent, file, cancelled, onFile) }
     }
 
     /** Importe des fichiers choisis un à un dans le sélecteur système. */
     fun importCloudUris(uris: List<Uri>, destination: String) {
-        if (uris.isEmpty()) return
         val dest = File(destination)
-        runOperation("Import depuis le cloud") { report ->
-            uris.forEachIndexed { i, uri ->
-                report(cloud.displayName(uri) ?: "document", i, uris.size)
-                cloud.importUri(uri, dest).onFailure { message = "Échec d'un import : ${it.message}" }
-            }
-            message = "${uris.size} fichier(s) importé(s) dans ${dest.name}"
-        }
+        transfer(
+            "Import depuis le cloud", uris, "importé(s) dans ${StorageRepo.labelOf(dest.path, volumes)}",
+            nameOf = { cloud.displayName(it) ?: "document" }
+        ) { uri, cancelled, _ -> cloud.importUri(uri, dest, cancelled) }
     }
 
     fun createCloudFolder(name: String) {
@@ -1728,16 +1947,10 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteCloudSelection() {
         val root = cloudRootInUse ?: return
-        val ids = cloudSelected.toList()
-        if (ids.isEmpty()) return
-        runOperation("Suppression dans le cloud") { report ->
-            ids.forEachIndexed { i, id ->
-                report(cloudEntries.firstOrNull { it.documentId == id }?.name ?: "", i, ids.size)
-                cloud.delete(Uri.parse(root.treeUri), id).onFailure { message = "Échec : ${it.message}" }
-            }
-            clearCloudSelection()
-            reloadCloud()
-        }
+        transfer(
+            "Suppression dans le cloud", cloudEntries.filter { it.documentId in cloudSelected }, "supprimé(s)",
+            nameOf = { it.name }, after = { clearCloudSelection(); reloadCloud() }
+        ) { item, _, _ -> cloud.delete(Uri.parse(root.treeUri), item.documentId) }
     }
 
     // ==================================================================
@@ -1745,6 +1958,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     // ==================================================================
 
     private var categoryJob: Job? = null
+    private var scannedAt = 0L
 
     /**
      * Recense les images, vidéos et documents de tout l'appareil.
@@ -1752,7 +1966,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun scanCategories(force: Boolean = false) {
         if (!hasStorageAccess) return
-        if (categoriesScanned && !force) return
+        // Une analyse couvre toutes les catégories : en ouvrir une autre n'a pas à la recommencer.
+        if (!force && (categoriesScanned || categoriesLoading)) return
         categoryJob?.cancel()
         categoriesLoading = true
         categoryJob = viewModelScope.launch {
@@ -1767,7 +1982,11 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                     MediaRepository.scan(ctx, roots, hidden) { scope.isActive }
                 }
                 categoryCache = result
+                // L'index d'Android garde un moment les fichiers supprimés, et d'autres ont pu
+                // l'être pendant l'analyse : ils revenaient dans la liste.
+                pruneCategoryCache()
                 categoriesScanned = true
+                scannedAt = android.os.SystemClock.elapsedRealtime()
                 categoriesLoading = false
             } catch (e: CancellationException) {
                 throw e
@@ -1781,20 +2000,26 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     fun openCategory(cat: MediaCategory) {
         categoryInUse = cat
         categoryFolder = null
+        positions.forget("cat|$cat|")
         screen = Screen.CATEGORY
         clearSelection()
         searchQuery = ""
         searchActive = false
-        scanCategories()
+        // Une photo prise depuis la dernière analyse doit y être. L'ancienne liste reste affichée
+        // en attendant, sans ce qui a été supprimé ailleurs.
+        val old = categoriesScanned && !categoriesLoading &&
+            android.os.SystemClock.elapsedRealtime() - scannedAt > SCAN_MAX_AGE
+        scanCategories(force = old)
+        pruneCategoryCache()
     }
 
     // ==================================================================
     // Utilitaires internes
     // ==================================================================
 
-    /** Empêche deux opérations lourdes de muter les mêmes fichiers simultanément. */
-    var operationRunning by mutableStateOf(false)
-        private set
+    var operationRunning: Boolean
+        get() = Operation.running
+        private set(v) { Operation.running = v }
 
     // ==================================================================
     // Partage réseau (serveur web pour le PC + transferts entre appareils)
@@ -1808,6 +2033,9 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     private val share: ShareRepository get() = (getApplication() as FmApplication).share
 
     var shareState by mutableStateOf(ShareState.STOPPED)
+        private set
+    /** En pause faute de réseau : éteint en apparence, mais il peut repartir de lui-même. */
+    var shareSuspended by mutableStateOf(false)
         private set
     var shareUrl by mutableStateOf<String?>(null)
         private set
@@ -1830,10 +2058,11 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Adresses des navigateurs vus dans les cinq dernières minutes. */
     private val webClients = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    var shareWebClients by mutableStateOf(0)
+    var shareWebClients by mutableIntStateOf(0)
         private set
 
     private fun wireShare() {
+        share.listener = this
         share.onState = { state, error ->
             viewModelScope.launch(Dispatchers.Main) {
                 shareState = state
@@ -1843,11 +2072,16 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         }
         share.onTransfer = {
             viewModelScope.launch(Dispatchers.Main) {
-                shareTransfers = share.transferList().reversed()
+                shareTransfers = share.transferList()
             }
         }
-        share.onOffer = { offer ->
-            viewModelScope.launch(Dispatchers.Main) { shareIncomingOffer = offer }
+        // Celle qui est affichée ne cède la place qu'une fois répondue ou expirée : remplacée sous
+        // le doigt, « Accepter » valait pour une autre. [answerShareOffer] enchaîne sur la suivante.
+        share.onOffer = {
+            viewModelScope.launch(Dispatchers.Main) {
+                val waiting = share.pendingOffers()
+                if (waiting.none { it.id == shareIncomingOffer?.id }) shareIncomingOffer = waiting.firstOrNull()
+            }
         }
         share.onPeers = { list ->
             viewModelScope.launch(Dispatchers.Main) { sharePeers = list }
@@ -1862,12 +2096,14 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         }
         shareConfig = share.config
         shareState = share.state
-        shareTransfers = share.transferList().reversed()
+        shareTransfers = share.transferList()
         refreshShareAddress()
     }
 
     /** Détache les rappels : voir [onCleared]. */
     private fun unwireShare() {
+        if (share.listener !== this) return
+        share.listener = null
         share.onState = { _, _ -> }
         share.onTransfer = {}
         share.onOffer = {}
@@ -1878,7 +2114,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshShare() {
         shareConfig = share.config
         shareState = share.state
-        shareTransfers = share.transferList().reversed()
+        shareTransfers = share.transferList()
         // Une proposition arrivée pendant que l'application était en arrière-plan doit
         // réapparaître au retour : sans cela, l'expéditeur attendait quatre-vingt-dix
         // secondes pour rien.
@@ -1888,14 +2124,12 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun refreshShareAddress() {
+        shareSuspended = share.suspended
         val url = if (share.state == ShareState.RUNNING) share.url() else null
         val changed = url != null && url != shareUrl
         shareUrl = url
         shareCode = share.accessCode
         if (url == null) { shareQr = null; return }
-        // L'adresse change à chaque renouvellement de bail DHCP ou reconnexion Wi-Fi :
-        // sans cela, la notification et le QR code affichaient indéfiniment l'ancienne.
-        if (changed) ShareService.refresh(getApplication())
         // Le QR ne se recalcule que lorsque l'adresse bouge. `refreshShare()` est appelée
         // à chaque retour au premier plan : on reproduisait la même image à l'identique,
         // encodage et bitmap de 640×640 compris, plusieurs fois par session.
@@ -1908,7 +2142,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Active ou coupe le partage. Le service de premier plan suit l'état. */
     fun toggleShare(context: Context) {
-        if (share.state == ShareState.RUNNING) {
+        if (share.state == ShareState.RUNNING || share.suspended) {
             share.stop()
             ShareService.stop(context)
             sharePeers = emptyList()
@@ -1935,7 +2169,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun clearShareTransfers() {
         val removed = share.clearTransfers()
-        shareTransfers = share.transferList().reversed()
+        shareTransfers = share.transferList()
         message = when {
             removed == 0 -> "Aucun transfert terminé à effacer"
             shareTransfers.isEmpty() -> "Historique effacé"
@@ -1956,15 +2190,14 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
      * Seuls le port, la racine partagée et l'exigence d'un code touchent à ce qui est
      * décidé à l'ouverture de la socket ; les autorisations, elles, sont relues à chaque
      * requête. Redémarrer pour elles **déconnectait le navigateur du PC** : l'arrêt vide
-     * les sessions et le démarrage tire un nouveau code d'accès. Autoriser le renommage
-     * en cours de partage — le cas normal, puisque le réglage est fermé par défaut —
-     * obligeait donc à ressaisir un code sur le PC pour une case cochée sur le téléphone.
+     * les sessions et le démarrage tire un nouveau code d'accès.
      */
+    /** Port, dossier visible ou exigence du code : le serveur redémarre, et coupe les PC connectés. */
+    fun restartsShare(config: ShareConfig) = config.port != shareConfig.port ||
+        config.rootPath != shareConfig.rootPath || config.requireCode != shareConfig.requireCode
+
     fun updateShareConfig(context: Context, config: ShareConfig) {
-        val previous = shareConfig
-        val needsRestart = config.port != previous.port ||
-            config.rootPath != previous.rootPath ||
-            config.requireCode != previous.requireCode
+        val needsRestart = restartsShare(config)
         val wasRunning = share.state == ShareState.RUNNING
         share.updateConfig(config)
         shareConfig = config
@@ -1991,11 +2224,15 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     /** Répond à une proposition d'envoi venue d'un autre appareil. */
     fun answerShareOffer(accept: Boolean) {
         val offer = shareIncomingOffer ?: return
-        share.answerOffer(offer.id, accept)
+        val taken = share.answerOffer(offer.id, accept)
         // Deux appareils peuvent proposer en même temps : on enchaîne au lieu de
         // perdre silencieusement la seconde demande.
         shareIncomingOffer = share.pendingOffers().firstOrNull()
-        message = if (accept) "Réception en cours…" else "Transfert refusé"
+        message = when {
+            !accept -> "Transfert refusé"
+            taken -> "Réception en cours…"
+            else -> "Demande expirée : demandez un nouvel envoi"
+        }
     }
 
     /**
@@ -2026,23 +2263,24 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Envoie la sélection courante du navigateur vers un appareil Android. */
     fun sendSelectionToPeer(peer: SharePeer) {
-        val files = selectedFiles().filter { it.isFile }
-        if (files.isEmpty()) {
-            message = "Sélectionnez d'abord des fichiers (les dossiers ne sont pas gérés)"
-            return
+        val paths = selected.toList()
+        viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) { paths.map { File(it) }.filter { it.isFile } }
+            if (files.isEmpty()) message = "Sélectionnez d'abord des fichiers (les dossiers ne sont pas gérés)"
+            else sendFilesToPeer(peer, files)
         }
-        sendFilesToPeer(peer, files)
     }
 
     fun sendFilesToPeer(peer: SharePeer, files: List<File>) {
         if (shareSending) { message = "Un envoi est déjà en cours"; return }
         shareSending = true
+        // Tout de suite : à la fin de l'envoi, on a pu en commencer une autre.
+        clearSelection()
         message = "Proposition envoyée à ${peer.name}, en attente d'acceptation…"
         viewModelScope.launch {
             val error = withContext(Dispatchers.IO) { share.sendFiles(peer, files) }
             shareSending = false
             message = error ?: "${files.size} fichier(s) envoyé(s) à ${peer.name}"
-            clearSelection()
         }
     }
 
@@ -2065,8 +2303,9 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
      * l'application en cours de route, plantage, système à court de mémoire : le code
      * d'extraction, tué net, n'a pas pu effacer sa sortie partielle. On le fait ici.
      *
-     * La sortie est toujours un dossier (ou un fichier) **neuf**, créé par l'extraction
-     * elle-même : la retirer ne touche à rien d'autre.
+     * Seul un nom provisoire ([FileOperations.PARTIAL]) est effacé : personne d'autre que
+     * l'extraction n'y a mis quoi que ce soit. Les versions d'avant la 2.7.0 donnaient tout de
+     * suite le nom définitif ; ce dossier-là a pu être complété depuis, on le laisse.
      */
     private fun recoverInterruptedExtraction() {
         // ⚠️ Appelée depuis le bloc init (via refreshAccess) : ne lire ici AUCUNE propriété
@@ -2083,16 +2322,16 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         prefs.extractionEnCours = null
         val partial = File(path)
         if (!partial.exists()) return
+        if (!partial.name.endsWith(FileOperations.PARTIAL)) {
+            message = "Une extraction a été interrompue : « ${partial.name} » est peut-être incomplet"
+            return
+        }
         viewModelScope.launch {
             withContext(Dispatchers.IO) { FileOperations.deleteRecursive(partial) }
-            message = "Une extraction a été interrompue (application fermée) : " +
-                "le dossier partiel « ${partial.name} » a été retiré"
+            message = "Une extraction a été interrompue (application fermée) : ce qu'elle avait commencé a été retiré"
             refreshCurrentView()
         }
     }
-
-    /** Annulation demandée par le bouton « Annuler » (écran ou notification). */
-    @Volatile private var cancelRequested = false
 
     /** Coût d'un fichier, en octets équivalents, pour le temps restant d'une copie. */
     private val FILE_COST = 1L shl 20
@@ -2101,20 +2340,11 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var opFilesDone = -1L
     @Volatile private var opFilesTotal = -1L
 
-    fun cancelOperation() {
-        cancelRequested = true
-        progress = progress?.copy(title = "Annulation…", cancellable = false)
-    }
+    fun cancelOperation() = Operation.cancel()
 
     /**
-     * Opération longue mesurée en octets et annulable : l'extraction d'une archive.
-     *
-     * Elle s'accompagne d'un service de premier plan ([OperationService]) : vingt minutes
-     * d'extraction ne tiennent pas sans lui, Android figeant l'application dès que
-     * l'écran s'éteint.
-     */
-    /**
-     * Opération longue dans le service de premier plan, annulable.
+     * Opération longue, annulable, accompagnée d'un service de premier plan
+     * ([OperationService]) : sans lui, Android fige l'application dès que l'écran s'éteint.
      * [items] : la progression compte des éléments (suppression) et non des octets ;
      * un total nul signifie « inventaire en cours », `done` étant alors le nombre trouvé.
      */
@@ -2128,13 +2358,13 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         operationRunning = true
-        cancelRequested = false
+        Operation.cancelRequested = false
         opFilesDone = -1
         opFilesTotal = -1
         val app = getApplication<Application>()
-        OperationService.onCancel = { cancelOperation() }
+        OperationService.onCancel = Operation::cancel
         OperationService.start(app, title)
-        viewModelScope.launch {
+        Operation.job = Operation.scope.launch {
             progress = OpProgress(title, indeterminate = true, cancellable = true)
             var lastTick = 0L
             var lastNotif = 0L
@@ -2149,7 +2379,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                         // Appelé par plusieurs fils d'écriture à la fois.
                         synchronized(lock) {
                             val now = System.currentTimeMillis()
-                            if (now - lastTick >= 100 && !cancelRequested) {
+                            // La dernière étape n'est annoncée qu'une fois : ne pas la sauter.
+                            if ((now - lastTick >= 100 || name == Archives.SETTLING) && !Operation.cancelRequested) {
                                 lastTick = now
                                 var eta = -1L
                                 if (!items && total > 0) {
@@ -2188,8 +2419,10 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                                     filesDone = opFilesDone, filesTotal = opFilesTotal,
                                     etaSeconds = eta
                                 )
-                                viewModelScope.launch(Dispatchers.Main.immediate) {
-                                    if (!cancelRequested) progress = snapshot
+                                Operation.scope.launch {
+                                    // Une mise à jour en retard ne doit pas rouvrir la fenêtre d'une
+                                    // opération déjà finie : elle ne se refermerait plus.
+                                    if (operationRunning && !Operation.cancelRequested) progress = snapshot
                                 }
                             }
                             // La notification, elle, se contente d'une mise à jour par seconde :
@@ -2211,12 +2444,14 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                                 OperationService.update(app, title, text, percent)
                             }
                         }
-                    }, { cancelRequested })
+                    }, { Operation.cancelRequested })
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message = "$title : ${e.message ?: "échec"}"
+            } catch (e: OutOfMemoryError) {
+                message = "$title : mémoire insuffisante"
             } finally {
                 // Terminée, annulée ou en échec : Archives a déjà rangé derrière lui.
                 prefs.extractionEnCours = null
@@ -2229,6 +2464,46 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun firstOf(problems: List<String>): String = if (problems.isEmpty()) "" else " · ${problems.first()}"
+
+    /**
+     * Enchaîne un transfert sur plusieurs éléments et en fait le bilan. Un échec n'est jamais
+     * recouvert par « 10 élément(s) envoyé(s) » : on effacerait ses originaux sur cette foi.
+     *
+     * @param done « envoyé(s) », « téléchargé(s) dans Photos »…
+     * @param isFolder un dossier interrompu reste à l'arrivée, à moitié rempli : on le dit.
+     * @param one traite un élément ; reçoit l'annulation et le nom du fichier en cours à montrer.
+     */
+    private fun <T> transfer(
+        title: String,
+        items: List<T>,
+        done: String,
+        nameOf: (T) -> String,
+        after: () -> Unit = {},
+        isFolder: (T) -> Boolean = { false },
+        one: (T, () -> Boolean, (String) -> Unit) -> Result<*>
+    ) {
+        if (items.isEmpty()) return
+        runByteOperation(title, items = true) { report, cancelled ->
+            val failed = mutableListOf<String>()
+            var ok = 0
+            var cut = ""
+            for ((i, item) in items.withIndex()) {
+                if (cancelled()) break
+                report(nameOf(item), i.toLong(), items.size.toLong())
+                one(item, cancelled) { name -> report(name, i.toLong(), items.size.toLong()) }
+                    .onSuccess { ok++ }
+                    .onFailure {
+                        if (!cancelled()) failed += "${nameOf(item)} (${it.message ?: "erreur"})"
+                        else if (isFolder(item)) cut = " · « ${nameOf(item)} » est incomplet à l'arrivée"
+                    }
+            }
+            after()
+            if (cancelled()) message = "Annulé : $ok élément(s) $done sur ${items.size}$cut${firstOf(failed)}"
+            else resultMessage(FileOperations.OperationResult(ok, failed), done)
+        }
+    }
+
     private fun runOperation(
         title: String,
         block: suspend ((String, Int, Int) -> Unit) -> Unit
@@ -2238,7 +2513,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         operationRunning = true
-        viewModelScope.launch {
+        Operation.job = Operation.scope.launch {
             progress = OpProgress(title, indeterminate = true)
             var lastTick = 0L
             try {
@@ -2250,7 +2525,7 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
                         if (now - lastTick >= 50 || (total > 0 && done >= total)) {
                             lastTick = now
                             val snapshot = OpProgress(title, name, done, total, indeterminate = total <= 0)
-                            viewModelScope.launch(Dispatchers.Main.immediate) { progress = snapshot }
+                            Operation.scope.launch { if (operationRunning) progress = snapshot }
                         }
                     }
                 }
@@ -2279,7 +2554,8 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
             val cleaned = withContext(Dispatchers.IO) {
                 snapshot.mapValues { (_, list) -> list.filter { File(it.path).exists() } }
             }
-            categoryCache = cleaned
+            // Une analyse a pu finir entre-temps : elle est plus fraîche.
+            if (categoryCache === snapshot) categoryCache = cleaned
         }
     }
 
@@ -2295,10 +2571,10 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun resultMessage(res: FileOperations.OperationResult, verb: String) {
-        message = if (res.hasError) {
-            "${res.succeeded} $verb, ${res.failed.size} échec(s) : ${res.failed.first()}"
-        } else {
-            "${res.succeeded} élément(s) $verb"
+        message = when {
+            !res.hasError -> "${res.succeeded} élément(s) $verb"
+            res.succeeded == 0 && res.failed.size == 1 -> "Échec : ${res.failed.first()}"
+            else -> "${res.succeeded} $verb, ${res.failed.size} échec(s) : ${res.failed.first()}"
         }
     }
 
@@ -2312,28 +2588,56 @@ class FmViewModel(app: Application) : AndroidViewModel(app) {
         unwireShare()
         // viewModelScope est déjà annulé : on ferme la session sur un fil dédié, car
         // la déconnexion SMB fait des entrées-sorties réseau interdites sur l'UI.
+        // Un transfert en cours garde sa session : la fermer ici le couperait au milieu.
         val repo = smb
-        Thread { runCatching { repo.disconnect() } }.start()
+        if (!operationRunning) Thread { runCatching { repo.disconnect() } }.start()
         vault.clearOpenCache()
     }
 
     /**
-     * Branchement du partage réseau : **dernier bloc de la classe**, après toutes les
+     * Mise en route : **le seul bloc `init` de la classe, et le dernier**, après toutes les
      * déclarations de propriétés.
      *
      * Kotlin exécute les initialiseurs de propriétés et les blocs `init` dans l'ordre du
-     * source. Appelé depuis le bloc `init` du début, `wireShare()` affectait des
-     * propriétés déléguées (`by mutableStateOf`) déclarées mille lignes plus bas : le
-     * délégué valait encore null et l'affectation levait une NullPointerException dans le
-     * constructeur du ViewModel. L'application se fermait instantanément au lancement,
-     * sans jamais rien afficher.
+     * source. Une propriété déléguée (`by mutableStateOf`) déclarée plus bas vaut encore
+     * null : l'affecter lève une NullPointerException dans le constructeur, et l'application
+     * se ferme au lancement sans rien afficher.
      *
-     * Il était jusqu'ici posé au milieu du fichier, où sa validité tenait à ce que
-     * personne ne déclare de nouvel état en dessous — une convention que rien
-     * n'appliquait. Ici, en toute fin de classe, la contrainte est respectée par
-     * construction : il n'y a plus rien après.
+     * Le piège vaut aussi pour les coroutines. `viewModelScope` tourne sur
+     * `Dispatchers.Main.immediate` : le début d'un `launch` s'exécute sur place, et si son
+     * `withContext(Dispatchers.IO)` a fini avant même d'être attendu, la suite aussi — donc
+     * dans le constructeur. Lancés d'un bloc `init` placé en tête, `refreshFavoriteStats()` et
+     * `refreshAccess()` faisaient ainsi planter un démarrage sur soixante environ
+     * (`DemarrageTest`). Ici, tout existe : il n'y a plus rien après.
      */
     init {
+        favorites = prefs.loadFavorites()
+        servers = prefs.loadServers()
+        cloudRoots = prefs.loadCloudRoots()
+        vaultConfigured = vault.isConfigured
+        viewModelScope.launch(Dispatchers.IO) {
+            // Copies en clair laissées par une application fermée coffre ouvert.
+            vault.clearOpenCache()
+            // Copies faites pour une autre application : nettoyées jusque-là au partage suivant, qui
+            // pouvait ne jamais venir.
+            val yesterday = System.currentTimeMillis() - 24L * 3600 * 1000
+            listOf("share", "cloud_open").forEach { name ->
+                File(ctx.cacheDir, name).listFiles()?.filter { it.lastModified() < yesterday }?.forEach { it.deleteRecursively() }
+            }
+        }
+        refreshFavoriteStats()
+        // L'écran appelle [refreshFromDisk] dès qu'il s'affiche : inutile de tout examiner deux fois.
+        hasStorageAccess = Permissions.hasFullStorageAccess(ctx)
         wireShare()
+        // `as?` : une application qui nous ouvre peut glisser n'importe quoi sous ce nom.
+        (saved.get<Any>(SAVED_FOLDER) as? String)?.takeIf { hasStorageAccess }?.let { openPath(it) }
+        // Écran rouvert pendant une opération : c'est l'ancien écran qui l'a lancée, et lui qui
+        // se relirait à la fin.
+        Operation.job?.takeIf { it.isActive }?.let { job ->
+            viewModelScope.launch {
+                job.join()
+                refreshCurrentView()
+            }
+        }
     }
 }

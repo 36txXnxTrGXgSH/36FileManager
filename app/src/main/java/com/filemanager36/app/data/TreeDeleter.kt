@@ -2,6 +2,7 @@ package com.filemanager36.app.data
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -58,11 +59,17 @@ object TreeDeleter {
     /**
      * Supprime [roots] et tout leur contenu.
      *
+     * @param accept faux : l'élément reste en place, et donc les dossiers qui le contiennent.
+     *   Demandé deux fois, à l'inventaire puis juste avant d'effacer : sur un gros dossier,
+     *   des minutes séparent les deux.
+     *   Un déplacement s'en sert pour n'effacer que ce qu'il a réellement copié : une photo
+     *   prise pendant les vingt minutes de copie n'a aucune copie, l'effacer la détruirait.
      * @param onProgress pendant l'inventaire : ("", trouvés, 0) ; ensuite : (nom, effacés, total).
      */
     fun delete(
         roots: List<File>,
         isCancelled: () -> Boolean = { false },
+        accept: ((Path, BasicFileAttributes) -> Boolean)? = null,
         onProgress: (name: String, done: Int, total: Int) -> Unit = { _, _, _ -> }
     ): Outcome {
         val files = ConcurrentLinkedQueue<Path>()
@@ -84,8 +91,9 @@ object TreeDeleter {
                 pool.submit(Runnable {
                     val p = root.toPath()
                     val attrs = attributes(p) ?: return@Runnable
+                    if (accept?.invoke(p, attrs) == false) return@Runnable
                     if (attrs.isDirectory) {
-                        scanDir(p, 0, files, dirsByDepth, found, isCancelled) { report("", found.get(), 0) }
+                        scanDir(p, 0, files, dirsByDepth, found, isCancelled, accept) { report("", found.get(), 0) }
                     } else {
                         files.add(p)
                         found.incrementAndGet()
@@ -99,7 +107,8 @@ object TreeDeleter {
             // 2. Fichiers (et liens), tous en parallèle.
             val deleted = AtomicInteger()
             val step: (Path) -> Unit = { p ->
-                if (p.toFile().delete()) {
+                val wanted = accept == null || attributes(p)?.let { accept(p, it) } == true
+                if (wanted && p.toFile().delete()) {
                     val d = deleted.incrementAndGet()
                     report(p.fileName?.toString().orEmpty(), d, total)
                 }
@@ -138,6 +147,7 @@ object TreeDeleter {
         dirsByDepth: ConcurrentHashMap<Int, ConcurrentLinkedQueue<Path>>,
         found: AtomicInteger,
         isCancelled: () -> Boolean,
+        accept: ((Path, BasicFileAttributes) -> Boolean)?,
         tick: () -> Unit
     ) {
         dirsByDepth.computeIfAbsent(depth) { ConcurrentLinkedQueue() }.add(dir)
@@ -149,9 +159,10 @@ object TreeDeleter {
             Files.newDirectoryStream(dir).use { stream ->
                 for (child in stream) {
                     val attrs = attributes(child) ?: continue
+                    if (accept?.invoke(child, attrs) == false) continue
                     if (attrs.isDirectory) {
                         subdirs += ForkJoinTask.adapt {
-                            scanDir(child, depth + 1, files, dirsByDepth, found, isCancelled, tick)
+                            scanDir(child, depth + 1, files, dirsByDepth, found, isCancelled, accept, tick)
                         }.fork()
                     } else {
                         files.add(child)
@@ -161,6 +172,8 @@ object TreeDeleter {
             }
         } catch (e: IOException) {
             // Dossier illisible : il restera, et la suppression le dira.
+        } catch (e: DirectoryIteratorException) {
+            // Support retiré au milieu de la lecture : même traitement.
         } catch (e: SecurityException) {
         }
         tick()

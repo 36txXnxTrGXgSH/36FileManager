@@ -3,14 +3,14 @@ package com.filemanager36.app.ui.components
 import android.graphics.Bitmap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,12 +19,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -43,13 +50,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.filemanager36.app.data.FileItem
 import com.filemanager36.app.data.OpProgress
+import com.filemanager36.app.data.SortField
+import com.filemanager36.app.ui.FmViewModel
 import com.filemanager36.app.util.FileKinds
 import com.filemanager36.app.util.Formatters
 import com.filemanager36.app.util.Thumbnails
@@ -61,16 +78,18 @@ fun FilePreviewIcon(
     file: File,
     isDirectory: Boolean,
     enableThumbnails: Boolean,
-    size: androidx.compose.ui.unit.Dp = 42.dp
+    size: Dp = 42.dp,
+    /** Date connue du fichier : modifié, sa vignette se refait. */
+    stamp: Long = 0L
 ) {
     val context = LocalContext.current
     val kind = remember(file.path, isDirectory) { FileKinds.of(file.name, isDirectory) }
-    var bitmap by remember(file.path) { mutableStateOf<Bitmap?>(Thumbnails.cached(file)) }
+    // Rien ici ne touche au disque : une clé USB en veille arrêtait le défilement à chaque ligne.
+    var bitmap by remember(file.path) { mutableStateOf<Bitmap?>(Thumbnails.peek(file)) }
 
-    LaunchedEffect(file.path, enableThumbnails) {
-        if (enableThumbnails && bitmap == null && FileKinds.previewable(kind) && file.isFile) {
-            bitmap = Thumbnails.load(context, file, kind)
-        }
+    LaunchedEffect(file.path, enableThumbnails, stamp) {
+        if (!enableThumbnails) bitmap = null
+        else if (FileKinds.previewable(kind)) Thumbnails.load(context, file, kind)?.let { bitmap = it }
     }
 
     Box(
@@ -123,22 +142,15 @@ fun FileRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .checkedRow(selected)
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
                 .padding(horizontal = 14.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box {
-                FilePreviewIcon(item.file, item.isDirectory, showThumbnails)
+                FilePreviewIcon(item.file, item.isDirectory, showThumbnails, stamp = item.lastModified)
                 if (selected) {
-                    Icon(
-                        Icons.Filled.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(16.dp)
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                    )
+                    CheckedMark(Modifier.align(Alignment.BottomEnd))
                 }
             }
             Spacer(Modifier.width(12.dp))
@@ -156,7 +168,7 @@ fun FileRow(
                         Icon(
                             Icons.Filled.Star,
                             contentDescription = "Favori",
-                            tint = Color(0xFFF5B301),
+                            tint = starColor(),
                             modifier = Modifier.size(14.dp)
                         )
                     }
@@ -203,6 +215,7 @@ fun FileGridCell(
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .checkedRow(selected)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         colors = androidx.compose.material3.CardDefaults.cardColors(
             containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer
@@ -214,13 +227,15 @@ fun FileGridCell(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Box {
-                FilePreviewIcon(item.file, item.isDirectory, showThumbnails, size = 64.dp)
+                FilePreviewIcon(item.file, item.isDirectory, showThumbnails, size = 64.dp, stamp = item.lastModified)
                 if (isFavorite) {
                     Icon(
-                        Icons.Filled.Star, null, tint = Color(0xFFF5B301),
+                        Icons.Filled.Star, "Favori", tint = starColor(),
                         modifier = Modifier.align(Alignment.TopEnd).size(14.dp)
                     )
                 }
+                // Le fond seul changeait, à peine : on supprimait sans être sûr de ce qui était coché.
+                if (selected) CheckedMark(Modifier.align(Alignment.BottomEnd))
             }
             Spacer(Modifier.height(6.dp))
             Text(
@@ -231,12 +246,74 @@ fun FileGridCell(
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
             Text(
-                if (item.isDirectory) "${item.childCount} élt." else Formatters.size(item.size),
+                if (!item.isDirectory) Formatters.size(item.size) else if (item.childCount >= 0) "${item.childCount} élt." else "dossier",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
+}
+
+/** Dit « coché » aux lecteurs d'écran ; rien pour les autres lignes, qu'il faudrait sinon toutes annoncer. */
+fun Modifier.checkedRow(checked: Boolean): Modifier = if (checked) semantics { selected = true } else this
+
+@Composable
+fun CheckedMark(modifier: Modifier = Modifier) = Icon(
+    Icons.Filled.CheckCircle, null,
+    tint = MaterialTheme.colorScheme.primary,
+    modifier = modifier.size(20.dp).background(MaterialTheme.colorScheme.surface, CircleShape)
+)
+
+/** En thème clair, le jaune ne se détachait ni du fond, ni de l'étoile éteinte. */
+@Composable
+fun starColor(onDark: Boolean = isSystemInDarkTheme()) = if (onDark) Color(0xFFF5B301) else Color(0xFF9A6700)
+
+/** Étoile pleine ou vide, nommée d'après ce que l'appui va faire. */
+@Composable
+fun FavoriteIcon(
+    favorite: Boolean,
+    size: Dp = 20.dp,
+    onDark: Boolean = isSystemInDarkTheme(),
+    off: Color = MaterialTheme.colorScheme.onSurfaceVariant
+) = Icon(
+    if (favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+    if (favorite) "Retirer des favoris" else "Ajouter aux favoris",
+    tint = if (favorite) starColor(onDark) else off,
+    modifier = Modifier.size(size)
+)
+
+/** Critères de tri ; celui en cours se voit, et se dit. */
+@Composable
+fun SortMenuItems(vm: FmViewModel, close: () -> Unit) {
+    SortField.entries.forEach { field ->
+        val current = vm.sortField == field
+        DropdownMenuItem(
+            text = { Text(field.label) },
+            leadingIcon = {
+                if (current) Icon(Icons.Filled.Check, "Tri actuel") else Spacer(Modifier.size(24.dp))
+            },
+            trailingIcon = {
+                if (current) Icon(
+                    if (vm.sortAscending) Icons.Filled.ArrowUpward else Icons.Filled.ArrowDownward,
+                    if (vm.sortAscending) "croissant" else "décroissant",
+                    Modifier.size(18.dp)
+                )
+            },
+            onClick = { vm.setSort(field); close() }
+        )
+    }
+}
+
+/** Barre à deux lignes, ou à champ de saisie : au-delà d'une police à 130 %, elle grandit avec le texte au lieu de le couper. */
+@Composable
+fun titleBarHeight(): Dp = maxOf(64.dp, with(LocalDensity.current) { 28.sp.toDp() + 16.sp.toDp() } * 1.25f)
+
+/** Amène la fin du chemin à l'écran : dans un dossier profond, on ne voyait que le début. */
+@Composable
+fun rememberPathScroll(): ScrollState {
+    val scroll = rememberScrollState()
+    LaunchedEffect(scroll.maxValue) { if (scroll.maxValue != Int.MAX_VALUE) scroll.scrollTo(scroll.maxValue) }
+    return scroll
 }
 
 @Composable
@@ -245,14 +322,16 @@ fun SectionTitle(text: String, action: (@Composable () -> Unit)? = null) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // Le bouton prend sa place d'abord, le titre passe à la ligne : en grande police,
+            // « Connecter » n'avait plus un seul pixel de large.
+            modifier = Modifier.weight(1f).semantics { heading() }
         )
         action?.invoke()
     }
@@ -288,16 +367,13 @@ fun EmptyState(icon: ImageVector, title: String, subtitle: String = "") {
 
 @Composable
 fun ProgressOverlay(progress: OpProgress, onCancel: (() -> Unit)? = null) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
-            // Bloque les interactions : sans cela, l'utilisateur pourrait lancer une
-            // seconde opération sur les mêmes fichiers pendant une copie en cours.
-            .pointerInput(Unit) { detectTapGestures { } },
-        contentAlignment = Alignment.Center
+    // Une vraie fenêtre : ni « Retour », ni un lecteur d'écran, ni un clavier n'atteignent la liste
+    // derrière, où l'on pouvait lancer une seconde opération sur les mêmes fichiers.
+    Dialog(
+        onDismissRequest = { },
+        properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
     ) {
-        Card(modifier = Modifier.padding(28.dp)) {
+        Card {
             Column(
                 modifier = Modifier.padding(22.dp).fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -357,4 +433,8 @@ fun ProgressOverlay(progress: OpProgress, onCancel: (() -> Unit)? = null) {
     }
 }
 
-val ScreenPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+/** Nombre d'éléments cochés, au bout du champ d'un filtre : en toutes lettres, il n'y restait plus la place d'écrire. */
+@Composable
+fun CheckedCount(n: Int) {
+    Text("✓ $n", Modifier.semantics { contentDescription = "$n coché(s)" }, maxLines = 1)
+}

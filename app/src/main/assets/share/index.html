@@ -140,7 +140,8 @@ main{max-width:1180px;margin:0 auto;padding:18px}
 .nm b{display:block;font-weight:520;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nm span{color:var(--muted);font-size:12.5px}
 .rowact{display:flex;gap:5px;opacity:0;transition:.15s}
-.row:hover .rowact,.row.sel .rowact{opacity:1}
+.row:hover .rowact,.row.sel .rowact,.row:focus-within .rowact{opacity:1}
+[role=link]:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
 @media(hover:none){.rowact{opacity:1}}
 .iconbtn{
   border:1px solid var(--line);background:var(--panel);border-radius:9px;
@@ -150,6 +151,14 @@ main{max-width:1180px;margin:0 auto;padding:18px}
 /* Plusieurs éléments cochés : seuls les boutons de la barre du haut agissent, sur la
    sélection entière. Laisser ceux des lignes donnerait deux cibles concurrentes. */
 #list.multi .rowact .manage{display:none}
+
+/* Sur un téléphone, les quatre boutons d'une ligne ne laissaient au nom que six lettres : ils passent
+   dessous. Et l'en-tête cesse d'être collant, il gardait pour lui 40 % de l'écran. */
+@media (max-width:560px){
+  .row{flex-wrap:wrap}
+  .rowact{flex:1 0 100%;justify-content:flex-end}
+}
+@media (max-width:560px),(max-height:480px){header{position:static}}
 
 .empty{padding:56px 20px;text-align:center;color:var(--muted)}
 .empty .big{font-size:40px;opacity:.35;margin-bottom:10px}
@@ -284,9 +293,9 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     <div class="logo">36</div>
     <h1>36FileManager</h1>
     <p>Saisissez le code affiché sur le téléphone.</p>
-    <input id="code" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="······">
+    <input id="code" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="······" aria-label="Code à six chiffres">
     <button class="btn primary" id="go">Se connecter</button>
-    <div id="gerr"></div>
+    <div id="gerr" role="alert"></div>
   </div>
 </div>
 
@@ -304,7 +313,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   <button class="btn" id="newfolder">＋ Nouveau dossier</button>
   <button class="btn" id="pick">↑ Envoyer des fichiers</button>
   <button class="btn" id="pickdir">↑ Envoyer un dossier</button>
-  <button class="btn ghost" id="reload">⟳</button>
+  <button class="btn ghost" id="reload" title="Actualiser" aria-label="Actualiser">⟳</button>
   <input type="file" id="filein" multiple class="hide">
   <!-- webkitdirectory : seul moyen d'obtenir une arborescence depuis un sélecteur.
        Chaque fichier arrive avec son webkitRelativePath, que le téléphone recrée. -->
@@ -341,7 +350,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
 </main>
 
 <div id="picker" class="hide">
-  <div class="card" role="dialog" aria-labelledby="pktitle">
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="pktitle" tabindex="-1">
     <h2 id="pktitle">Déplacer vers…</h2>
     <div class="crumbs" id="pkcrumbs"></div>
     <div id="pklist"></div>
@@ -353,29 +362,31 @@ main{max-width:1180px;margin:0 auto;padding:18px}
 </div>
 
 <div id="conflict" class="hide">
-  <div class="card">
-    <h2>Ce fichier existe déjà</h2>
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="cftitle" tabindex="-1">
+    <h2 id="cftitle">Ce fichier existe déjà</h2>
     <div class="fname" id="cfname"></div>
     <div class="cmp">
       <div>
         <span>Sur le téléphone</span><b id="cfphone"></b>
         <span class="cexact hide" id="cfphonex"></span>
+        <span class="cexact" id="cfphonedate"></span>
         <span class="cdur hide" id="cfphonedur"></span>
       </div>
       <div>
         <span>Sur cet ordinateur</span><b id="cfpc"></b>
         <span class="cexact hide" id="cfpcx"></span>
+        <span class="cexact" id="cfpcdate"></span>
         <span class="cdur hide" id="cfpcdur"></span>
       </div>
     </div>
     <button class="btn" id="cfskip">Garder celui du téléphone</button>
     <button class="btn" id="cfkeep">Garder les deux</button>
     <button class="btn primary" id="cfreplace">Remplacer par celui du PC</button>
-    <label><input type="checkbox" id="cfall"> Appliquer à tous les fichiers suivants</label>
+    <label><input type="checkbox" id="cfall"> Appliquer aux fichiers suivants de cet envoi</label>
   </div>
 </div>
 
-<div id="toast"></div>
+<div id="toast" role="status"></div>
 
 <script>
 (function () {
@@ -399,6 +410,8 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   // ailleurs est ignorée. Sans cela, une recherche lente de dix secondes venait
   // recouvrir le dossier ouvert entre-temps.
   var navSeq = 0;
+  /** Endroit affiché, et hauteur où l'on en était dans chaque dossier quitté. */
+  var place = null, heights = {};
 
   // Le téléphone rappelle ses autorisations dans chaque réponse : un interrupteur
   // basculé pendant que la page est ouverte prend effet au listage suivant, sans qu'il
@@ -414,6 +427,19 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   }
 
   function $(id) { return document.getElementById(id); }
+
+  /** Vrai entre une ouverture au clavier et l'affichage : le focus suit alors dans la nouvelle liste. */
+  var byKey = false;
+
+  /** Ouvrable au clavier comme à la souris : Tab pour y venir, Entrée pour ouvrir. */
+  function openable(el, fn) {
+    el.tabIndex = 0;
+    el.setAttribute("role", "link");
+    el.onkeydown = function (e) {
+      if (e.key !== "Enter") return;
+      e.preventDefault(); byKey = true; fn();
+    };
+  }
 
   function size(n) {
     if (n <= 0) return "—";
@@ -439,7 +465,10 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   }
 
   function api(url, opts) {
-    return fetch(url, opts || {}).then(function (r) {
+    return fetch(url, opts || {}).catch(function () {
+      // Le navigateur dirait « Failed to fetch », dans sa langue à lui.
+      var e = new Error("Téléphone injoignable"); e.lost = true; throw e;
+    }).then(function (r) {
       if (r.status === 401) { showGate(); throw new Error("Session expirée"); }
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error(j.error || ("Erreur " + r.status));
@@ -483,8 +512,10 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: "code=" + encodeURIComponent(v)
     }).then(function (r) { return r.json(); }).then(function (j) {
-      if (j.ok) { showApp(); load(null); }
-      else { $("gerr").textContent = "Code incorrect."; $("code").value = ""; $("code").focus(); }
+      // Le champ se vide aussi quand le code est bon : il change à chaque partage, et six vieux
+      // chiffres dans un champ de six empêchaient de taper les nouveaux au retour de cet écran.
+      if (j.ok) { $("code").value = ""; showApp(); load(null); }
+      else { $("gerr").textContent = j.error || "Code incorrect."; $("code").value = ""; $("code").focus(); }
     }).catch(function () { $("gerr").textContent = "Téléphone injoignable."; });
   }
 
@@ -565,6 +596,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       var i = document.createElement("i"); i.style.width = pct + "%";
       b.appendChild(i); el.appendChild(b);
       el.onclick = function () { load(v.path); };
+      openable(el, el.onclick);
       bar.appendChild(el);
     });
   }
@@ -603,6 +635,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       bar.appendChild(fill); main.appendChild(bar);
       card.appendChild(main);
       card.onclick = function () { load(v.path); };
+      openable(card, card.onclick);
       list.appendChild(card);
     });
     $("count").textContent = vols.length + " volume" + (vols.length > 1 ? "s" : "");
@@ -641,7 +674,31 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   function render(d) {
     if (typeof d.manage === "boolean") setCaps(d.upload, d.manage);
     renderSpace(d.volumes || [], d.volume);
+    var from = place, y = window.scrollY;
     var searching = d.view === "search";
+    place = searching ? "?" + d.q : d.view === "volumes" ? "" : d.path || "";
+    // La liste se recharge à la fin d'un envoi : au même endroit, ce qui était coché le reste.
+    var ticked = {};
+    if (from === place) Object.keys(sel).forEach(function (i) { ticked[entries[i].path] = true; });
+    draw(d, searching);
+    $("list").querySelectorAll(".row").forEach(function (row, i) {
+      if (!ticked[entries[i].path]) return;
+      row.querySelector("input").checked = true;
+      toggle(i, row, true);
+    });
+    if (byKey) {
+      byKey = false;
+      var first = $("list").querySelector("[role=link], input") || $("crumbs").lastChild;
+      if (first) first.focus({ preventScroll: true });
+    }
+    // Un dossier s'ouvre en haut de sa liste. En remontant, on retrouve la ligne d'où l'on venait ;
+    // après un envoi ou un renommage, rien ne bouge.
+    if (from === null || from === place) return;
+    heights[from] = y;
+    window.scrollTo(0, from.indexOf(place + "/") === 0 ? heights[place] || 0 : 0);
+  }
+
+  function draw(d, searching) {
     if (!searching && view === "search") {
       // On quitte une recherche : le champ se vide, sinon il annoncerait une
       // recherche qui n'est plus affichée.
@@ -676,7 +733,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       row.className = "row"; row.dataset.i = i;
 
       var cb = document.createElement("input");
-      cb.type = "checkbox";
+      cb.type = "checkbox"; cb.setAttribute("aria-label", "Sélectionner " + f.name);
       cb.onclick = function (ev) { ev.stopPropagation(); toggle(i, row, cb.checked); };
       row.appendChild(cb);
 
@@ -694,6 +751,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
 
       var nm = document.createElement("div"); nm.className = "nm";
       var b = document.createElement("b"); b.textContent = f.name; nm.appendChild(b);
+      if (f.dir) openable(b, function () { load(f.path); });
       var sp = document.createElement("span");
       sp.textContent = (f.dir ? "Dossier" : size(f.size)) + " · " + when(f.mtime);
       nm.appendChild(sp);
@@ -765,6 +823,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   function mkBtn(txt, title, fn) {
     var b = document.createElement("button");
     b.className = "iconbtn"; b.textContent = txt; b.title = title; b.onclick = fn;
+    b.setAttribute("aria-label", title);
     return b;
   }
 
@@ -916,6 +975,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     $("pktitle").textContent = "Déplacer " +
       (items.length === 1 ? "« " + items[0].name + " »" : items.length + " éléments") + " vers…";
     $("picker").classList.remove("hide");
+    $("picker").firstElementChild.focus();
     // Départ : le dossier affiché. Depuis une recherche, celui du premier élément —
     // il n'y a pas d'autre dossier « courant » qui ait un sens.
     pickerLoad(view === "search" ? parentOf(items[0].path) : cur);
@@ -1047,8 +1107,10 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   // ni explication.
 
   var queue = [], activeUploads = 0, seq = 0;
+  /** Numérote les envois de cette page : le téléphone reconnaît un second essai du même fichier. */
+  var pageId = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  var MAX_TRIES = 3;
   /** Réponse « appliquer à tous » retenue pour les conflits suivants. */
-  var conflictAll = null;
   var conflictOpen = false;
   /** Numéro de la boîte de conflit affichée : une mesure de durée tardive ne s'écrit
    *  pas dans la boîte du fichier suivant. */
@@ -1108,10 +1170,13 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     if (!canUpload) { toast("L'envoi est désactivé sur le téléphone."); return; }
     if (!cur) { toast("Ouvrez d'abord un dossier."); return; }
     if (!items.length) { toast("Aucun fichier à envoyer."); return; }
+    // « Appliquer à tous » vaut pour ce dépôt-ci : un second, lancé pendant que le premier part
+    // encore, héritait de sa réponse, et « Remplacer » y passait sans que rien ne soit demandé.
+    var batch = { all: null };
     var dir = cur;
     items.forEach(function (it) {
       var q = {
-        id: ++seq, file: it.file, rel: it.rel, dir: dir,
+        id: ++seq, file: it.file, rel: it.rel, dir: dir, batch: batch,
         state: "attente", mode: "", sent: 0, msg: "En attente"
       };
       q.box = makeBox(q);
@@ -1152,7 +1217,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       q.state === "fini" ? " done" :
       q.state === "ignore" ? " skip" :
       q.state === "echec" ? " err" :
-      q.state === "attente" || q.state === "conflit" ? " wait" : ""
+      q.state === "attente" || q.state === "conflit" || q.state === "reprise" ? " wait" : ""
     );
     q.pct.textContent = q.msg;
     q.retry.classList.toggle("hide", q.state !== "echec");
@@ -1162,7 +1227,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   function updateBar() {
     var waiting = 0, running = 0, failed = 0, done = 0;
     queue.forEach(function (q) {
-      if (q.state === "attente" || q.state === "conflit") waiting++;
+      if (q.state === "attente" || q.state === "conflit" || q.state === "reprise") waiting++;
       else if (q.state === "envoi" || q.state === "verif") running++;
       else if (q.state === "echec") failed++;
       else done++;
@@ -1206,23 +1271,25 @@ main{max-width:1180px;margin:0 auto;padding:18px}
   // ensuite qu'ils y étaient déjà n'aurait aucun sens.
   function check(q) {
     q.state = "verif"; q.msg = "Vérification…"; paint(q);
-    post("/api/precheck", "path=" + enc(q.dir) + "&rel=" + enc(q.rel) + "&size=" + q.file.size)
+    post("/api/precheck", "path=" + enc(q.dir) + "&rel=" + enc(q.rel) + "&size=" + q.file.size +
+      "&mtime=" + q.file.lastModified)
       .then(function (r) {
         if (r.state === "absent") return upload(q);
         if (r.state === "same") {
-          // Même nom, même taille : demandé par l'utilisateur, on ne remplace pas et on
-          // ne fabrique pas un doublon numéroté non plus.
-          skipped(q, "Déjà présent, identique · ignoré");
+          // Même nom, même taille, et rien de plus récent ici : demandé par l'utilisateur, on ne
+          // remplace pas et on ne fabrique pas un doublon numéroté non plus. « Identique » serait
+          // trop dire : le contenu n'a pas été comparé.
+          skipped(q, "Déjà présent, même taille · ignoré");
           release(q);
           return;
         }
-        // Tailles différentes, ou un dossier porte ce nom : la décision revient à
-        // l'utilisateur, jamais au programme.
-        if (conflictAll) {
+        // Tailles différentes, version plus récente ici, ou dossier de ce nom : la décision
+        // revient à l'utilisateur, jamais au programme.
+        if (q.batch.all) {
           // Réponse déjà donnée pour tous : on enchaîne sur place, en gardant le
           // créneau d'envoi que cet élément occupe déjà.
-          if (conflictAll === "skip") { skipped(q, "Conservé sur le téléphone"); release(q); return; }
-          q.mode = conflictAll === "replace" ? "replace" : "";
+          if (q.batch.all === "skip") { skipped(q, "Conservé sur le téléphone"); release(q); return; }
+          q.mode = q.batch.all === "replace" ? "replace" : "";
           q.decided = true;
           return upload(q);
         }
@@ -1232,7 +1299,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
         paint(q);
         release(q);
       })
-      .catch(function (e) { fail(q, e.message); });
+      .catch(function (e) { if (e.lost) lost(q, e.message); else fail(q, e.message); });
   }
 
   function askNextConflict() {
@@ -1242,7 +1309,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       if (queue[i].state === "conflit") { q = queue[i]; break; }
     }
     if (!q) return;
-    if (conflictAll) { decide(q, conflictAll); return; }
+    if (q.batch.all) { decide(q, q.batch.all); return; }
 
     conflictOpen = true;
     $("cfname").textContent = q.rel || q.file.name;
@@ -1254,7 +1321,9 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     // « 28 Mo » contre « 28 Mo » ne dit pas pourquoi les deux fichiers diffèrent : quand
     // l'arrondi les rend identiques, la taille exacte s'affiche en dessous.
     var phoneBytes = q.info.state === "directory" ? -1 : q.info.size;
-    var sameRounded = phoneBytes >= 0 && size(phoneBytes) === size(q.file.size);
+    var sameRounded = phoneBytes >= 0 && phoneBytes !== q.file.size && size(phoneBytes) === size(q.file.size);
+    $("cfphonedate").textContent = q.info.state === "directory" ? "" : when(q.info.mtime);
+    $("cfpcdate").textContent = when(q.file.lastModified);
     $("cfphonex").classList.toggle("hide", !sameRounded);
     $("cfpcx").classList.toggle("hide", !sameRounded);
     if (sameRounded) {
@@ -1277,20 +1346,22 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       });
     }
     $("cfall").checked = false;
-    // Remplacer un dossier par un fichier n'a pas de sens : le bouton disparaît.
-    $("cfreplace").classList.toggle("hide", q.info.state === "directory");
+    // Remplacer un dossier par un fichier n'a pas de sens, et remplacer détruit autant que
+    // supprimer : sans cette autorisation, le bouton disparaît.
+    $("cfreplace").classList.toggle("hide", q.info.state === "directory" || !canManage);
     $("conflict").classList.remove("hide");
+    $("conflict").firstElementChild.focus();
 
     function answer(choice) {
       var all = $("cfall").checked;
-      if (all) conflictAll = choice;
+      if (all) q.batch.all = choice;
       $("conflict").classList.add("hide");
       conflictOpen = false;
       decide(q, choice);
       if (all) {
         // Les conflits déjà en attente reçoivent la même réponse sans rouvrir la boîte.
         queue.forEach(function (other) {
-          if (other.state === "conflit") decide(other, choice);
+          if (other.state === "conflit" && other.batch === q.batch) decide(other, choice);
         });
       }
       askNextConflict();
@@ -1332,7 +1403,8 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     var xhr = new XMLHttpRequest();
     q.xhr = xhr;
     xhr.open("POST", "/api/upload?path=" + enc(q.dir) + "&rel=" + enc(q.rel) +
-      "&size=" + q.file.size + (q.mode ? "&mode=" + q.mode : ""));
+      "&size=" + q.file.size + "&mtime=" + q.file.lastModified + "&id=" + pageId + "-" + q.id +
+      (q.mode ? "&mode=" + q.mode : ""));
     xhr.setRequestHeader("X-Fm36", "1");
     xhr.upload.onprogress = function (e) {
       if (!e.lengthComputable) return;
@@ -1345,7 +1417,12 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       if (xhr.status >= 200 && xhr.status < 300) {
         q.state = "fini";
         q.bar.style.width = "100%";
-        q.msg = (q.mode === "replace" ? "Remplacé · " : "Envoyé · ") + size(q.file.size);
+        // Ce que le téléphone a fait, et non ce qui lui a été demandé : l'autorisation de remplacer a
+        // pu être retirée entre-temps, et le fichier se pose alors à côté.
+        var done = {};
+        try { done = JSON.parse(xhr.responseText); } catch (e) {}
+        q.msg = (done.replaced ? "Remplacé · " : "Envoyé · ") + size(q.file.size) +
+          (done.name && done.name !== q.file.name ? " · nommé « " + done.name + " »" : "");
         paint(q);
         scheduleReload(q.dir);
       } else {
@@ -1357,9 +1434,24 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     };
     // Une coupure réseau, un Wi-Fi qui s'endort : le fichier n'est pas perdu, il est
     // relançable. C'est tout l'intérêt de garder l'objet File dans la file.
-    xhr.onerror = function () { fail(q, "Connexion perdue", true); release(q); };
-    xhr.ontimeout = function () { fail(q, "Délai dépassé", true); release(q); };
+    xhr.onerror = function () { lost(q, "Connexion perdue"); };
+    xhr.ontimeout = function () { lost(q, "Délai dépassé"); };
     xhr.send(fd);
+  }
+
+  /**
+   * Plus de réponse du téléphone. Un Wi-Fi qui change de bande suffit, et une nuit d'envois s'arrêtait
+   * là : on réessaie tout seul, trois fois, un peu plus tard à chaque fois, avant de déclarer l'échec.
+   */
+  function lost(q, msg) {
+    q.tries = (q.tries || 0) + 1;
+    if (q.tries > MAX_TRIES) { fail(q, msg); return; }
+    q.state = "reprise";
+    q.msg = msg + " · nouvel essai (" + q.tries + "/" + MAX_TRIES + ")";
+    q.bar.style.width = "0";
+    paint(q);
+    release(q);
+    setTimeout(function () { q.state = q.decided ? "pret" : "attente"; pump(); }, 3000 * q.tries);
   }
 
   function fail(q, msg, counted) {
@@ -1371,6 +1463,7 @@ main{max-width:1180px;margin:0 auto;padding:18px}
 
   function relaunch(q) {
     if (q.state !== "echec") return;
+    q.tries = 0;
     q.bar.style.width = "0";
     // Un élément dont le conflit était tranché repart sur cette décision ; les autres
     // repassent par la vérification, qui rattrape le cas d'un envoi finalement arrivé.
@@ -1392,7 +1485,6 @@ main{max-width:1180px;margin:0 auto;padding:18px}
       if (over) q.box.remove();
       return !over;
     });
-    conflictAll = null;
     updateBar();
   };
 
@@ -1449,19 +1541,25 @@ main{max-width:1180px;margin:0 auto;padding:18px}
     if (!entries.length) { enqueue(fromFileList(dt.files || [])); return; }
 
     toast("Lecture du contenu…");
-    var out = [];
-    Promise.all(entries.map(function (en) { return walk(en, "", out); }))
-      .then(function () { enqueue(out); });
+    var out = [], lost = [];
+    Promise.all(entries.map(function (en) { return walk(en, "", out, lost); }))
+      .then(function () {
+        enqueue(out);
+        // Un chemin de plus de 260 caractères sous Windows, par exemple : l'oublier sans le
+        // dire ferait effacer l'original en croyant tout avoir copié.
+        if (lost.length) alert(lost.length + " élément(s) illisible(s), non envoyé(s) :\n\n" +
+          lost.slice(0, 15).join("\n") + (lost.length > 15 ? "\n…" : ""));
+      });
   });
 
-  /** Parcourt une entrée déposée, fichier ou dossier, et rassemble ses fichiers. */
-  function walk(entry, prefix, out) {
+  /** Parcourt une entrée déposée, fichier ou dossier : ses fichiers dans `out`, l'illisible dans `lost`. */
+  function walk(entry, prefix, out, lost) {
     return new Promise(function (resolve) {
       if (entry.isFile) {
         entry.file(function (f) {
           out.push({ file: f, rel: prefix + entry.name });
           resolve();
-        }, function () { resolve(); });
+        }, function () { lost.push(prefix + entry.name); resolve(); });
         return;
       }
       if (!entry.isDirectory) return resolve();
@@ -1473,13 +1571,13 @@ main{max-width:1180px;margin:0 auto;padding:18px}
         reader.readEntries(function (batch) {
           if (!batch.length) {
             Promise.all(found.map(function (e) {
-              return walk(e, prefix + entry.name + "/", out);
+              return walk(e, prefix + entry.name + "/", out, lost);
             })).then(resolve);
             return;
           }
           found = found.concat(Array.prototype.slice.call(batch));
           more();
-        }, function () { resolve(); });
+        }, function () { lost.push(prefix + entry.name + "/"); resolve(); });
       })();
     });
   }

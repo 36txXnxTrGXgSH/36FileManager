@@ -16,6 +16,9 @@ object SafeName {
      *  porte sur les octets et non sur les caractères — « é » en compte deux. */
     private const val MAX_BYTES = 200
 
+    /** Au-delà, ce qui suit le dernier point n'est pas une extension. */
+    private const val MAX_EXT_BYTES = 15
+
     private val CONTROL = Regex("[\\x00-\\x1f\\x7f]")
 
     /**
@@ -23,19 +26,35 @@ object SafeName {
      * L'appelant **doit** traiter la chaîne vide comme un refus.
      */
     fun of(raw: String): String {
+        // Les caractères de contrôle partent **en premier** : « .\u0001. » n'est pas « .. »,
+        // mais le devient une fois nettoyé. Tester avant de nettoyer laissait une archive
+        // piégée remonter hors de son dossier et y remplacer une photo.
         // Les deux séparateurs : un serveur Windows renvoie des antislashs.
-        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
-        if (base == "." || base == "..") return ""
-        val clean = CONTROL.replace(base, "")
-        if (clean.isBlank()) return ""
-        val bytes = clean.toByteArray(Charsets.UTF_8)
-        if (bytes.size <= MAX_BYTES) return clean
-        // On tronque sur le tableau d'octets en reculant jusqu'au début d'un caractère
-        // complet : une boucle de `dropLast` ré-encoderait toute la chaîne à chaque tour
-        // et pourrait couper une paire de substitution en deux.
-        var cut = MAX_BYTES
-        while (cut > 0 && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
-        return String(bytes, 0, cut, Charsets.UTF_8).trim()
+        val base = CONTROL.replace(raw, "").substringAfterLast('/').substringAfterLast('\\').trim()
+        if (base.isBlank() || isDots(base)) return ""
+        if (base.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) return base
+        // L'extension survit à la coupe : sans elle, une vidéo au nom très long n'est plus
+        // reconnue par aucune application.
+        val ext = base.substringAfterLast('.', "")
+            .let { if (it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= MAX_EXT_BYTES) ".$it" else "" }
+        val stem = cut(base.dropLast(ext.length), MAX_BYTES - ext.toByteArray(Charsets.UTF_8).size)
+        // Nouveau contrôle après la coupe : « .. » suivi de 300 espaces redeviendrait « .. ».
+        return (stem + ext).takeUnless { it.isBlank() || isDots(it) }.orEmpty()
+    }
+
+    private fun isDots(s: String) = s == "." || s == ".."
+
+    /**
+     * Coupe à [max] octets, en reculant jusqu'au début d'un caractère complet : une boucle
+     * de `dropLast` ré-encoderait toute la chaîne à chaque tour et pourrait couper une
+     * paire de substitution en deux.
+     */
+    private fun cut(s: String, max: Int): String {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= max) return s
+        var end = max
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+        return String(bytes, 0, end, Charsets.UTF_8).trim()
     }
 
     /** Variante repli : renvoie [fallback] plutôt qu'une chaîne vide. */

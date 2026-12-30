@@ -7,19 +7,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -27,6 +35,8 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Unarchive
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,11 +50,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,9 +62,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,10 +91,19 @@ fun VaultScreen(vm: FmViewModel) {
     var restorePicker by remember { mutableStateOf(false) }
     var deleteDialog by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    var codeDialog by remember { mutableStateOf(false) }
 
-    BackHandler {
-        if (vm.vaultSelected.isNotEmpty()) vm.clearVaultSelection() else vm.goHome()
+    // Pas de capture d'écran du coffre, ni d'aperçu dans la liste des applications récentes.
+    DisposableEffect(activity) {
+        val secure = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        activity?.window?.addFlags(secure)
+        onDispose { activity?.window?.clearFlags(secure) }
     }
+
+    if (codeDialog) ChangeCodeDialog(vm) { codeDialog = false }
+
+    val back = { if (vm.vaultSelected.isNotEmpty()) vm.clearVaultSelection() else vm.goHome() }
+    BackHandler(onBack = back)
 
     if (restorePicker) {
         FolderPickerDialog(
@@ -107,7 +130,7 @@ fun VaultScreen(vm: FmViewModel) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(onClick = { vm.goHome() }) {
+                    IconButton(onClick = back) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour")
                     }
                 },
@@ -149,6 +172,11 @@ fun VaultScreen(vm: FmViewModel) {
                                     )
                                     androidx.compose.material3.HorizontalDivider()
                                 }
+                                DropdownMenuItem(
+                                    text = { Text("Changer le code") },
+                                    leadingIcon = { Icon(Icons.Filled.Key, null) },
+                                    onClick = { codeDialog = true; menu = false }
+                                )
                                 if (activity != null && BiometricHelper.isAvailable(context)) {
                                     DropdownMenuItem(
                                         text = {
@@ -181,6 +209,7 @@ fun VaultScreen(vm: FmViewModel) {
             Modifier
                 .fillMaxSize()
                 .padding(inner)
+                .consumeWindowInsets(inner)
         ) {
             when {
                 !vm.vaultConfigured -> VaultSetup(vm)
@@ -191,15 +220,23 @@ fun VaultScreen(vm: FmViewModel) {
                     "Depuis un dossier, sélectionnez des éléments puis « Déplacer vers le coffre-fort »."
                 )
                 else -> LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                    if (vm.vaultEntries.any { it.nameLost }) item {
+                        Note(
+                            "La liste du coffre a été abîmée : les fichiers « retrouvés » sont là, mais sans leur nom. " +
+                                "Restaurez-les, puis touchez-les pour choisir « Ouvrir en tant que… »."
+                        )
+                    }
                     items(vm.vaultEntries, key = { it.id }) { entry ->
                         val selected = vm.vaultSelected.contains(entry.id)
                         Row(
                             Modifier
                                 .fillMaxWidth()
+                                // Toute la ligne : la case seule ne disait pas de quel fichier il s'agit.
+                                .toggleable(selected, role = Role.Checkbox) { vm.toggleVaultSelect(entry.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Checkbox(checked = selected, onCheckedChange = { vm.toggleVaultSelect(entry.id) })
+                            Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.padding(12.dp))
                             val kind = FileKinds.of(entry.name, false)
                             Icon(
                                 FileKinds.icon(kind), null,
@@ -210,7 +247,8 @@ fun VaultScreen(vm: FmViewModel) {
                             Column(Modifier.weight(1f)) {
                                 Text(entry.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "${Formatters.size(entry.size)} · ajouté le ${Formatters.dateShort(entry.addedAt)}",
+                                    (if (entry.nameLost) "" else "${Formatters.size(entry.size)} · ") +
+                                        "ajouté le ${Formatters.dateShort(entry.addedAt)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -220,10 +258,25 @@ fun VaultScreen(vm: FmViewModel) {
                             }
                         }
                     }
+                    item { Note(ONLY_HERE) }
                 }
             }
         }
     }
+}
+
+/** Dit à la création, et rappelé sous la liste : un coffre créé avant la 2.7.0 ne l'avait jamais vu. */
+private const val ONLY_HERE =
+    "Désinstaller l'application ou effacer ses données détruit le coffre et tout ce qu'il contient. Restaurez vos fichiers avant."
+
+@Composable
+private fun Note(text: String) {
+    Text(
+        text,
+        Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 @Composable
@@ -231,10 +284,20 @@ private fun VaultSetup(vm: FmViewModel) {
     var code by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    val create = {
+        when {
+            code.length < MIN_CODE -> error = "Le code doit contenir au moins $MIN_CODE caractères"
+            code != confirm -> error = "Les deux saisies ne correspondent pas"
+            else -> vm.setupVault(code) { }
+        }
+    }
 
     Column(
         Modifier
             .fillMaxSize()
+            // Le clavier recouvrait le bouton : l'écran remonte, et défile.
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -254,6 +317,18 @@ private fun VaultSetup(vm: FmViewModel) {
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        Spacer(Modifier.height(12.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    ONLY_HERE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+        }
         Spacer(Modifier.height(20.dp))
         OutlinedTextField(
             value = code,
@@ -261,7 +336,7 @@ private fun VaultSetup(vm: FmViewModel) {
             label = { Text("Code ou mot de passe") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(10.dp))
@@ -271,7 +346,8 @@ private fun VaultSetup(vm: FmViewModel) {
             label = { Text("Confirmer") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { create() }),
             modifier = Modifier.fillMaxWidth()
         )
         error?.let {
@@ -280,15 +356,10 @@ private fun VaultSetup(vm: FmViewModel) {
         }
         Spacer(Modifier.height(18.dp))
         Button(
-            onClick = {
-                when {
-                    code.length < 4 -> error = "Le code doit contenir au moins 4 caractères"
-                    code != confirm -> error = "Les deux saisies ne correspondent pas"
-                    else -> vm.setupVault(code) { }
-                }
-            },
+            onClick = create,
+            enabled = !vm.vaultBusy,
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Créer le coffre-fort") }
+        ) { Text(if (vm.vaultBusy) "Un instant…" else "Créer le coffre-fort") }
     }
 }
 
@@ -299,13 +370,19 @@ private fun VaultUnlock(vm: FmViewModel, activity: FragmentActivity?) {
     var error by remember { mutableStateOf<String?>(null) }
     val bioReady = vm.prefs.isBiometricEnabled && activity != null && BiometricHelper.isAvailable(context)
 
+    val focus = remember { FocusRequester() }
+    val unlock = { vm.unlockVault(code) { ok -> if (!ok) { error = "Code incorrect"; code = "" } } }
+
     LaunchedEffect(bioReady) {
         if (bioReady) tryBiometricUnlock(vm, activity!!) { error = it }
+        else runCatching { focus.requestFocus() }
     }
 
     Column(
         Modifier
             .fillMaxSize()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -338,8 +415,9 @@ private fun VaultUnlock(vm: FmViewModel, activity: FragmentActivity?) {
             label = { Text("Code") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth()
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { unlock() }),
+            modifier = Modifier.fillMaxWidth().focusRequester(focus)
         )
         error?.let {
             Spacer(Modifier.height(8.dp))
@@ -347,14 +425,13 @@ private fun VaultUnlock(vm: FmViewModel, activity: FragmentActivity?) {
         }
         Spacer(Modifier.height(16.dp))
         Button(
-            onClick = {
-                vm.unlockVault(code) { ok -> if (!ok) error = "Code incorrect" }
-            },
+            onClick = unlock,
+            enabled = !vm.vaultBusy,
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(Icons.Filled.LockOpen, null, Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Déverrouiller")
+            Text(if (vm.vaultBusy) "Un instant…" else "Déverrouiller")
         }
         if (bioReady) {
             Spacer(Modifier.height(10.dp))
@@ -368,6 +445,55 @@ private fun VaultUnlock(vm: FmViewModel, activity: FragmentActivity?) {
             }
         }
     }
+}
+
+/** Longueur minimale du code du coffre. */
+private const val MIN_CODE = 4
+
+@Composable
+private fun ChangeCodeDialog(vm: FmViewModel, onDismiss: () -> Unit) {
+    var old by remember { mutableStateOf("") }
+    var new by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Changer le code") },
+        text = {
+            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                CodeField("Code actuel", old, ImeAction.Next) { old = it; error = null }
+                CodeField("Nouveau code", new, ImeAction.Next) { new = it; error = null }
+                CodeField("Confirmer le nouveau code", confirm, ImeAction.Done) { confirm = it; error = null }
+                error?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !vm.vaultBusy, onClick = {
+                when {
+                    new.length < MIN_CODE -> error = "Le code doit contenir au moins $MIN_CODE caractères"
+                    new != confirm -> error = "Les deux saisies ne correspondent pas"
+                    else -> vm.changeVaultCode(old, new) { problem -> if (problem == null) onDismiss() else error = problem }
+                }
+            }) { Text("Changer") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Annuler") } }
+    )
+}
+
+@Composable
+private fun CodeField(label: String, value: String, action: ImeAction, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = action),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+    )
 }
 
 private fun tryBiometricUnlock(vm: FmViewModel, activity: FragmentActivity, onError: (String) -> Unit) {

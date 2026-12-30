@@ -1,5 +1,8 @@
 package com.filemanager36.app.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -9,16 +12,20 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -32,7 +39,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lan
@@ -71,6 +77,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,12 +90,14 @@ import com.filemanager36.app.data.SmbServer
 import com.filemanager36.app.data.StorageVolumeInfo
 import com.filemanager36.app.ui.FmViewModel
 import com.filemanager36.app.ui.Screen
+import com.filemanager36.app.ui.components.ConfirmDialog
 import com.filemanager36.app.ui.components.FolderPickerDialog
 import com.filemanager36.app.ui.components.SectionTitle
 import com.filemanager36.app.ui.components.ServerDialog
 import com.filemanager36.app.ui.components.StorageAccessDialog
 import com.filemanager36.app.ui.components.StorageBar
 import com.filemanager36.app.ui.components.TextInputDialog
+import com.filemanager36.app.ui.components.titleBarHeight
 import com.filemanager36.app.util.FileKind
 import com.filemanager36.app.util.FileKinds
 import com.filemanager36.app.util.Formatters
@@ -100,6 +109,8 @@ fun HomeScreen(vm: FmViewModel) {
     val context = LocalContext.current
     var serverDialog by remember { mutableStateOf(false) }
     var editingServer by remember { mutableStateOf<SmbServer?>(null) }
+    var serverToForget by remember { mutableStateOf<SmbServer?>(null) }
+    var cloudToForget by remember { mutableStateOf<com.filemanager36.app.data.CloudRoot?>(null) }
     var pendingImport by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var renamingCloudId by remember { mutableStateOf<String?>(null) }
     var nouveautesOuvertes by remember { mutableStateOf(false) }
@@ -107,11 +118,34 @@ fun HomeScreen(vm: FmViewModel) {
 
     val legacyPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { vm.refreshAccess() }
+    ) { answers ->
+        vm.refreshAccess()
+        // Refus définitif : Android ne demandera plus rien, seule la fiche de l'application permet d'accorder.
+        val write = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (answers[write] == false && (context as? Activity)?.shouldShowRequestPermissionRationale(write) == false) {
+            runCatching { context.startActivity(Permissions.appSettingsIntent(context)) }
+        }
+    }
 
     val allFilesLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { vm.refreshAccess() }
+
+    /** Certaines tablettes et télévisions n'ont pas l'écran « Accès à tous les fichiers » : l'application se fermait. */
+    fun requestAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            legacyPermission.launch(Permissions.legacyPermissions())
+            return
+        }
+        val screens = listOf(
+            Permissions.manageAllFilesIntent(context),
+            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            Permissions.appSettingsIntent(context)
+        )
+        if (screens.none { runCatching { allFilesLauncher.launch(it) }.isSuccess }) {
+            vm.message = "Écran des réglages introuvable sur cet appareil"
+        }
+    }
 
     // Connexion d'un dossier cloud (Drive, OneDrive, Dropbox, Nextcloud…).
     val treeLauncher = rememberLauncherForActivityResult(
@@ -131,16 +165,44 @@ fun HomeScreen(vm: FmViewModel) {
         pendingImport = uris
     }
 
+    /** Le sélecteur de documents d'Android peut manquer, lui aussi. */
+    fun pick(launcher: ActivityResultLauncher<Intent>, intent: Intent) {
+        runCatching { launcher.launch(intent) }
+            .onFailure { vm.message = "Le sélecteur de fichiers d'Android est introuvable sur cet appareil" }
+    }
+
     if (serverDialog) {
         ServerDialog(
             initial = editingServer,
-            onDelete = editingServer?.let { s -> { vm.deleteServer(s.id); serverDialog = false; editingServer = null } },
+            onDelete = editingServer?.let { s -> { serverToForget = s } },
             onDismiss = { serverDialog = false; editingServer = null },
             onSave = {
-                vm.saveServer(it)
+                vm.saveAndConnect(it)
                 serverDialog = false
                 editingServer = null
             }
+        )
+    }
+
+    serverToForget?.let { s ->
+        ConfirmDialog(
+            title = "Retirer ce lecteur",
+            message = "L'adresse et le mot de passe de « ${s.label} » seront oubliés. Les fichiers du serveur ne sont pas touchés.",
+            confirmLabel = "Retirer",
+            destructive = true,
+            onDismiss = { serverToForget = null },
+            onConfirm = { vm.deleteServer(s.id); serverToForget = null; serverDialog = false; editingServer = null }
+        )
+    }
+
+    cloudToForget?.let { root ->
+        ConfirmDialog(
+            title = "Déconnecter cet espace",
+            message = "« ${root.label} » quittera l'accueil. Ses fichiers ne sont pas touchés ; pour le retrouver, il faudra le rattacher de nouveau.",
+            confirmLabel = "Déconnecter",
+            destructive = true,
+            onDismiss = { cloudToForget = null },
+            onConfirm = { vm.removeCloudRoot(root.id); cloudToForget = null }
         )
     }
 
@@ -181,11 +243,7 @@ fun HomeScreen(vm: FmViewModel) {
             volumes = vm.volumes,
             onRequest = {
                 accessDialog = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    allFilesLauncher.launch(Permissions.manageAllFilesIntent(context))
-                } else {
-                    legacyPermission.launch(Permissions.legacyPermissions())
-                }
+                requestAccess()
             },
             onDismiss = { accessDialog = false }
         )
@@ -194,6 +252,7 @@ fun HomeScreen(vm: FmViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
+                expandedHeight = titleBarHeight(),
                 actions = {
                     IconButton(onClick = { vm.openSearch(null) }) {
                         Icon(Icons.Filled.Search, "Rechercher sur le téléphone")
@@ -206,12 +265,15 @@ fun HomeScreen(vm: FmViewModel) {
                     // Toucher le titre rouvre l'historique complet des nouveautés : c'est
                     // là que se trouve déjà le numéro de version, qu'on vient consulter
                     // pour savoir ce qu'on a entre les mains.
-                    Column(Modifier.clickable { nouveautesOuvertes = true }) {
-                        Text("36FileManager", fontWeight = FontWeight.Bold)
+                    Column(Modifier.clickable(onClickLabel = "Voir les nouveautés") { nouveautesOuvertes = true }) {
+                        Text("36FileManager", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        // Court : en grande police, la version et « Nouveautés » disparaissaient.
                         Text(
-                            "Gestionnaire de fichiers · v${BuildConfig.VERSION_NAME} · Nouveautés",
+                            "v${BuildConfig.VERSION_NAME} · Nouveautés",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -247,13 +309,7 @@ fun HomeScreen(vm: FmViewModel) {
                                 style = MaterialTheme.typography.bodySmall
                             )
                             Spacer(Modifier.height(12.dp))
-                            Button(onClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    allFilesLauncher.launch(Permissions.manageAllFilesIntent(context))
-                                } else {
-                                    legacyPermission.launch(Permissions.legacyPermissions())
-                                }
-                            }) { Text("Accorder l'accès") }
+                            Button(onClick = { requestAccess() }) { Text("Accorder l'accès") }
                         }
                     }
                 }
@@ -278,6 +334,8 @@ fun HomeScreen(vm: FmViewModel) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
+                                // Deux tuiles voisines gardent la même hauteur, l'une sur deux lignes ou non.
+                                .height(IntrinsicSize.Min)
                                 .padding(bottom = 10.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
@@ -299,7 +357,7 @@ fun HomeScreen(vm: FmViewModel) {
                                     },
                                     container = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                     onClick = { vm.openCategory(cat) },
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f).fillMaxHeight()
                                 )
                             }
                             // Rangée incomplète : on comble pour garder la même largeur.
@@ -335,6 +393,7 @@ fun HomeScreen(vm: FmViewModel) {
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
                         .padding(horizontal = 16.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -345,7 +404,7 @@ fun HomeScreen(vm: FmViewModel) {
                         subtitle = "${vm.favorites.size} raccourci(s)",
                         container = MaterialTheme.colorScheme.secondaryContainer,
                         onClick = { vm.goToScreen(Screen.FAVORITES) },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).fillMaxHeight()
                     )
                     SpaceTile(
                         icon = Icons.Filled.Lock,
@@ -358,7 +417,7 @@ fun HomeScreen(vm: FmViewModel) {
                         },
                         container = MaterialTheme.colorScheme.tertiaryContainer,
                         onClick = { vm.goToScreen(Screen.VAULT) },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).fillMaxHeight()
                     )
                 }
             }
@@ -380,7 +439,7 @@ fun HomeScreen(vm: FmViewModel) {
             // ---------------- Cloud ----------------
             item {
                 SectionTitle("Espaces cloud (Drive, OneDrive…)") {
-                    TextButton(onClick = { treeLauncher.launch(CloudRepository.openTreeIntent()) }) {
+                    TextButton(onClick = { pick(treeLauncher, CloudRepository.openTreeIntent()) }) {
                         Icon(Icons.Filled.Add, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Connecter")
@@ -404,7 +463,7 @@ fun HomeScreen(vm: FmViewModel) {
                             )
                             Spacer(Modifier.height(10.dp))
                             OutlinedButton(
-                                onClick = { documentsLauncher.launch(CloudRepository.openDocumentsIntent()) }
+                                onClick = { pick(documentsLauncher, CloudRepository.openDocumentsIntent()) }
                             ) {
                                 Icon(Icons.Filled.CloudDownload, null, Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -453,7 +512,7 @@ fun HomeScreen(vm: FmViewModel) {
                                     DropdownMenuItem(
                                         text = { Text("Déconnecter") },
                                         leadingIcon = { Icon(Icons.Filled.Delete, null) },
-                                        onClick = { vm.removeCloudRoot(root.id); rowMenu = false }
+                                        onClick = { cloudToForget = root; rowMenu = false }
                                     )
                                 }
                             }
@@ -462,7 +521,7 @@ fun HomeScreen(vm: FmViewModel) {
                 }
                 item {
                     TextButton(
-                        onClick = { documentsLauncher.launch(CloudRepository.openDocumentsIntent()) },
+                        onClick = { pick(documentsLauncher, CloudRepository.openDocumentsIntent()) },
                         modifier = Modifier.padding(horizontal = 12.dp)
                     ) {
                         Icon(Icons.Filled.CloudDownload, null, Modifier.size(16.dp))
@@ -546,12 +605,8 @@ private fun SpaceTile(
             Icon(icon, null, Modifier.size(24.dp), tint = tint)
             Spacer(Modifier.height(8.dp))
             Text(label, fontWeight = FontWeight.SemiBold)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            // Sans limite d'une ligne : à 200 %, il ne restait que « Appuyez pou… ».
+            Text(subtitle, style = MaterialTheme.typography.labelSmall)
         }
     }
 }
@@ -590,7 +645,8 @@ private fun VolumeCard(v: StorageVolumeInfo, onClick: () -> Unit) {
                     StorageBar(v.usedFraction)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "${Formatters.size(v.usedBytes)} utilisés sur ${Formatters.size(v.totalBytes)}",
+                        "${Formatters.size(v.usedBytes)} utilisés sur ${Formatters.size(v.totalBytes)}" +
+                            if (v.writable) "" else " · lecture seule",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -609,6 +665,26 @@ private fun VolumeCard(v: StorageVolumeInfo, onClick: () -> Unit) {
 }
 
 /**
+ * Voyant du partage. Il n'existe que partage en marche : l'accueil se redessinait sinon à chaque
+ * image, 60 à 120 fois par seconde, pour un point invisible. Et seul le point est redessiné.
+ */
+@Composable
+private fun PulsingDot() {
+    val pulse = rememberInfiniteTransition(label = "share").animateFloat(
+        initialValue = 0.45f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse),
+        label = "pulse"
+    )
+    Box(
+        Modifier
+            .size(11.dp)
+            .graphicsLayer { alpha = pulse.value }
+            .clip(CircleShape)
+            .background(Color(0xFF6EE7A0))
+    )
+}
+
+/**
  * Bandeau du partage réseau sur l'accueil. Vert et animé quand il tourne, sobre
  * sinon : l'état doit se lire sans entrer dans l'écran, car un serveur laissé
  * ouvert sur le réseau est exactement ce qu'on ne veut pas oublier.
@@ -616,12 +692,6 @@ private fun VolumeCard(v: StorageVolumeInfo, onClick: () -> Unit) {
 @Composable
 private fun ShareBanner(vm: FmViewModel) {
     val running = vm.shareState == com.filemanager36.app.data.ShareState.RUNNING
-    val transition = rememberInfiniteTransition(label = "share")
-    val pulse by transition.animateFloat(
-        initialValue = 0.45f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse),
-        label = "pulse"
-    )
 
     Card(
         modifier = Modifier
@@ -671,21 +741,17 @@ private fun ShareBanner(vm: FmViewModel) {
                 )
                 Text(
                     if (running) (vm.shareUrl ?: "Actif")
-                    else "Vers un PC par navigateur, ou vers un autre Android",
+                    else if (vm.shareSuspended) "En pause : reprendra si ce réseau revient vite"
+                    else "Vers un PC ou un autre Android",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (running) Color.White.copy(alpha = 0.9f)
                     else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             if (running) {
-                Box(
-                    Modifier
-                        .size(11.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF6EE7A0).copy(alpha = pulse))
-                )
+                PulsingDot()
                 Spacer(Modifier.width(6.dp))
             }
             Icon(

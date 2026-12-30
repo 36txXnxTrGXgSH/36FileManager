@@ -5,7 +5,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
@@ -37,7 +35,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -55,10 +52,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.filemanager36.app.ui.FmViewModel
+import com.filemanager36.app.ui.components.CheckedMark
 import com.filemanager36.app.ui.components.ConfirmDialog
 import com.filemanager36.app.ui.components.EmptyState
+import com.filemanager36.app.ui.rememberListState
 import com.filemanager36.app.ui.components.FolderPickerDialog
 import com.filemanager36.app.ui.components.TextInputDialog
+import com.filemanager36.app.ui.components.checkedRow
+import com.filemanager36.app.ui.components.rememberPathScroll
 import com.filemanager36.app.util.FileKinds
 import com.filemanager36.app.util.Formatters
 
@@ -116,6 +117,7 @@ fun CloudScreen(vm: FmViewModel) {
                 title = "Renommer",
                 label = "Nouveau nom",
                 initial = item.name,
+                keepExtension = !item.isDirectory,
                 onDismiss = { renameDialog = false },
                 onConfirm = { vm.renameCloud(item.documentId, it); renameDialog = false }
             )
@@ -128,7 +130,8 @@ fun CloudScreen(vm: FmViewModel) {
     if (deleteDialog) {
         ConfirmDialog(
             title = "Supprimer dans le cloud",
-            message = "Supprimer ${vm.cloudSelected.size} élément(s) de votre espace cloud ?",
+            message = "Supprimer ${vm.cloudSelected.size} élément(s) de votre espace cloud ? " +
+                "Les dossiers seront supprimés avec tout leur contenu.",
             confirmLabel = "Supprimer",
             destructive = true,
             onDismiss = { deleteDialog = false },
@@ -148,7 +151,7 @@ fun CloudScreen(vm: FmViewModel) {
                     title = {
                         Text(
                             if (vm.cloudSelected.isNotEmpty()) "${vm.cloudSelected.size} sélectionné(s)"
-                            else vm.cloudRootInUse?.label ?: "Cloud",
+                            else vm.cloudStack.lastOrNull()?.second ?: vm.cloudRootInUse?.label ?: "Cloud",
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -221,7 +224,10 @@ fun CloudScreen(vm: FmViewModel) {
                     "Dossier vide",
                     "Utilisez « Envoyer un dossier local ici » pour y déposer des fichiers."
                 )
-                else -> LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                else -> LazyColumn(
+                    state = rememberListState(vm.positions, "${vm.cloudPlace}|${vm.sortField}|${vm.sortAscending}"),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
                     items(vm.cloudEntries, key = { it.documentId }) { item ->
                         val selected = vm.cloudSelected.contains(item.documentId)
                         Surface(
@@ -231,6 +237,7 @@ fun CloudScreen(vm: FmViewModel) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
+                                    .checkedRow(selected)
                                     .combinedClickable(
                                         onClick = {
                                             if (vm.cloudSelected.isNotEmpty()) vm.toggleCloudSelect(item.documentId)
@@ -258,6 +265,7 @@ fun CloudScreen(vm: FmViewModel) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                if (selected) CheckedMark()
                             }
                         }
                     }
@@ -274,8 +282,8 @@ private fun CloudBreadcrumbs(vm: FmViewModel) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .horizontalScroll(rememberPathScroll())
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             vm.cloudStack.forEachIndexed { i, (_, name) ->
@@ -293,7 +301,7 @@ private fun CloudBreadcrumbs(vm: FmViewModel) {
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .clickable { vm.cloudJumpTo(i) }
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .padding(horizontal = 8.dp, vertical = 14.dp)
                 )
             }
         }

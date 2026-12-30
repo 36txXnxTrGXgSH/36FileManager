@@ -173,14 +173,25 @@ class Prefs(context: Context) {
 
     // ---------- Coffre-fort ----------
 
-    var vaultSalt: String?
-        get() = sp.getString(K_VAULT_SALT, null)
-        set(v) = sp.edit().putString(K_VAULT_SALT, v).apply()
+    val vaultSalt: String? get() = sp.getString(K_VAULT_SALT, null)
 
     /** Clé de données (DEK) chiffrée par la clé dérivée du code : "iv:cipher" en Base64. */
-    var vaultWrappedKey: String?
-        get() = sp.getString(K_VAULT_WRAPPED, null)
-        set(v) = sp.edit().putString(K_VAULT_WRAPPED, v).apply()
+    val vaultWrappedKey: String? get() = sp.getString(K_VAULT_WRAPPED, null)
+
+    /**
+     * Le sel et la clé vont ensemble : l'un sans l'autre, le coffre est perdu. Une seule
+     * écriture, attendue (`commit` et non `apply`) — des fichiers seront peut-être chiffrés
+     * avec cette clé, et leurs originaux effacés, dans la seconde qui suit.
+     */
+    @android.annotation.SuppressLint("ApplySharedPref")
+    fun saveVaultKey(salt: String, wrappedKey: String): Boolean {
+        val oldSalt = vaultSalt
+        val oldKey = vaultWrappedKey
+        if (sp.edit().putString(K_VAULT_SALT, salt).putString(K_VAULT_WRAPPED, wrappedKey).commit()) return true
+        // Disque plein : `commit` a déjà changé la mémoire, et seul le nouveau code ouvrirait.
+        sp.edit().putString(K_VAULT_SALT, oldSalt).putString(K_VAULT_WRAPPED, oldKey).apply()
+        return false
+    }
 
     /** DEK chiffrée par la clé Keystore protégée par la biométrie. */
     var vaultBioBlob: String?

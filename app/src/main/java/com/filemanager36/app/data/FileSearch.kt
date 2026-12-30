@@ -84,9 +84,8 @@ object FileSearch {
         val words = terms(query)
         if (words.isEmpty()) return Outcome(0, 0, truncated = false, stopped = false)
 
-        // Racines canoniques : `isSymlink` compare chemin canonique et chemin absolu, et
-        // une racine désignée par un raccourci (« /sdcard ») ferait prendre chacun de ses
-        // enfants pour un lien.
+        // Racines canoniques : « /sdcard » et « /storage/emulated/0 » sont le même dossier, à ne
+        // parcourir qu'une fois.
         val queue = ArrayDeque<Pair<File, Int>>()
         val seen = HashSet<String>()
         for (root in roots) {

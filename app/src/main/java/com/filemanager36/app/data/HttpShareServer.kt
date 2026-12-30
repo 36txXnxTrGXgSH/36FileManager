@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.filemanager36.app.util.FileKind
 import com.filemanager36.app.util.FileKinds
+import com.filemanager36.app.util.Thumbnails
+import com.filemanager36.app.util.Formatters
 import com.filemanager36.app.util.NetworkUtil
 import com.filemanager36.app.util.SafeName
 import java.io.BufferedInputStream
@@ -12,17 +14,14 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
+import kotlin.math.abs
 
 /**
  * Serveur HTTP embarqué : le téléphone devient une page web que l'on ouvre depuis
@@ -39,7 +38,9 @@ import java.util.zip.ZipOutputStream
  */
 class HttpShareServer(
     private val context: Context,
-    private val hooks: Hooks
+    private val hooks: Hooks,
+    /** Patience pour une réponse que personne ne lit : voir [dropStalled]. */
+    private val stallMs: Int = BODY_TIMEOUT_MS
 ) {
 
     /** Tout ce que le serveur doit demander au reste de l'application. */
@@ -53,14 +54,16 @@ class HttpShareServer(
          * Un appareil Android propose un envoi ; l'utilisateur doit répondre.
          * @return false si la file d'attente est pleine.
          */
-        fun onOfferReceived(offer: ShareOffer): Boolean
+        /** @return null si la proposition est retenue, sinon la raison du refus, montrée à l'expéditeur. */
+        fun onOfferReceived(offer: ShareOffer): String?
         fun offerById(id: String): ShareOffer?
         /** La proposition a été entièrement honorée : elle doit cesser d'exister. */
         fun closeOffer(id: String)
         /** Début d'une réception ; renvoie l'identifiant de transfert à suivre. */
         fun onIncomingStart(name: String, total: Long, peerName: String): String
         fun onIncomingProgress(id: String, bytes: Long)
-        fun onIncomingDone(id: String, saved: File?, error: String?)
+        /** @param error null si le fichier est arrivé entier. */
+        fun onIncomingDone(id: String, error: String?)
     }
 
     private val running = AtomicBoolean(false)
@@ -70,6 +73,9 @@ class HttpShareServer(
 
     /** Connexions ouvertes, pour pouvoir vraiment les couper à l'arrêt. */
     private val liveSockets = java.util.Collections.synchronizedSet(HashSet<Socket>())
+
+    /** Réponses en cours, pour [dropStalled]. */
+    private val outlets = java.util.concurrent.ConcurrentHashMap<Socket, Outlet>()
 
     /**
      * Jetons de session délivrés aux navigateurs authentifiés, avec leur date
@@ -87,8 +93,19 @@ class HttpShareServer(
      * Compté plutôt que booléen : douze fils servent en parallèle, et le premier à
      * terminer relâcherait le verrou sous les autres.
      */
-    private val awakeCount = java.util.concurrent.atomic.AtomicInteger(0)
-    @Volatile private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var awakeCount = 0
+    @Volatile private var awakeSince = 0L
+    private val wakeLock by lazy {
+        (context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
+            .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "36fm:transfert")
+            .apply { setReferenceCounted(false) }
+    }
+
+    /**
+     * Fichiers promis à un envoi en cours, chemins en minuscules. Deux « cover.jpg » déposés
+     * ensemble voyaient le nom libre tous les deux et s'écrivaient l'un dans l'autre.
+     */
+    private val claimed = HashSet<String>()
 
     /**
      * Volumes partagés, avec l'instant du calcul. Voir [rootDirs] : le balayage des
@@ -101,30 +118,27 @@ class HttpShareServer(
 
     private class LoginAttempts(var count: Int = 0, var blockedUntil: Long = 0)
 
-    val isRunning: Boolean get() = running.get()
-
     // ------------------------------------------------------------------
     // Cycle de vie
     // ------------------------------------------------------------------
 
     /**
-     * @param bindAddress adresse locale sur laquelle écouter. **Ne jamais passer null
-     * en production** : une liaison générique (0.0.0.0 / ::) ouvrirait aussi le
-     * serveur sur l'interface de données mobiles, où beaucoup d'opérateurs attribuent
-     * une adresse IPv6 publique — le téléphone serait alors joignable depuis Internet.
+     * @param bindAddress adresse locale sur laquelle écouter. Jamais une liaison générique
+     * (0.0.0.0 / ::), qui ouvrirait aussi le serveur sur l'interface de données mobiles, où
+     * beaucoup d'opérateurs attribuent une adresse IPv6 publique — le téléphone serait alors
+     * joignable depuis Internet.
      * @return le port réellement ouvert, ou une erreur explicite.
      */
-    fun start(port: Int, bindAddress: String?): Result<Int> = runCatching {
+    fun start(port: Int, bindAddress: String): Result<Int> = runCatching {
         if (running.get()) return Result.success(serverSocket?.localPort ?: port)
         // Le dossier partagé a pu changer dans les réglages : ne pas repartir sur
         // l'ancien jeu de volumes.
         rootsCache = null
         val socket = ServerSocket()
         socket.reuseAddress = true
-        val endpoint = if (bindAddress != null)
-            java.net.InetSocketAddress(java.net.InetAddress.getByName(bindAddress), port)
-        else java.net.InetSocketAddress(port)
-        socket.bind(endpoint, 48)
+        socket.bind(java.net.InetSocketAddress(java.net.InetAddress.getByName(bindAddress), port), 48)
+        // Le fil d'accueil se réveille de temps en temps, même sans visite : voir [dropStalled].
+        socket.soTimeout = minOf(STALL_CHECK_MS, stallMs)
         serverSocket = socket
         running.set(true)
         // File d'attente bornée : sans borne, un balayage de ports accumulerait des
@@ -145,8 +159,11 @@ class HttpShareServer(
                 // redémarrage, l'ancien fil doit mourir au lieu de tourner à vide sur
                 // une socket fermée — ce qui saturait un cœur du processeur.
                 if (!running.get() || serverSocket !== socket || socket.isClosed) break
+                dropStalled()
                 val client = try {
                     socket.accept()
+                } catch (e: java.net.SocketTimeoutException) {
+                    continue
                 } catch (e: Exception) {
                     if (socket.isClosed || !running.get() || serverSocket !== socket) break
                     // Panne passagère : une courte pause évite la boucle folle.
@@ -168,13 +185,25 @@ class HttpShareServer(
         }
     }
 
-    /** @return false si la connexion a été refusée et fermée. */
-    private fun accept(client: Socket): Boolean {
+    /**
+     * Coupe les réponses que plus personne ne lit. Une lecture a un délai, une écriture jamais :
+     * huit téléchargements ouverts sans être lus tenaient huit fils sur douze aussi longtemps que
+     * l'appareil d'en face le voulait. Une vidéo mise en pause redemandera la suite en repartant.
+     */
+    private fun dropStalled() {
+        val now = elapsed()
+        outlets.forEach { (socket, outlet) ->
+            val since = outlet.waitingSince
+            if (since > 0 && now - since > stallMs) runCatching { socket.close() }
+        }
+    }
+
+    private fun accept(client: Socket) {
         // Nombre de connexions simultanées borné : douze fils bloqués en lecture
         // suffiraient sinon à rendre le serveur muet (attaque « Slowloris »).
         if (!isLocalPeer(client)) {
             runCatching { client.close() }
-            return false
+            return
         }
         // Plafond global *et* par adresse : sans le second, une seule machine pouvait
         // occuper les vingt-quatre places et rendre le partage muet pour les autres.
@@ -182,29 +211,24 @@ class HttpShareServer(
         val fromPeer = synchronized(liveSockets) {
             liveSockets.count { it.inetAddress?.hostAddress == peer }
         }
-        if (liveSockets.size >= MAX_CONNECTIONS || fromPeer >= MAX_PER_PEER) {
-            runCatching { client.close() }
-            return false
-        }
         val executor = pool
-        if (executor == null || executor.isShutdown) {
+        if (liveSockets.size >= MAX_CONNECTIONS || fromPeer >= MAX_PER_PEER || executor == null) {
             runCatching { client.close() }
-            return false
+            return
         }
         liveSockets.add(client)
-        return try {
+        try {
             executor.execute {
                 try { handle(client) } catch (e: Throwable) { /* jamais fatal */ }
                 finally {
+                    outlets.remove(client)
                     liveSockets.remove(client)
                     runCatching { client.close() }
                 }
             }
-            true
         } catch (e: Exception) {
             liveSockets.remove(client)
             runCatching { client.close() }
-            false
         }
     }
 
@@ -277,9 +301,12 @@ class HttpShareServer(
         client.soTimeout = HEADER_TIMEOUT_MS
         client.tcpNoDelay = true
         val input = BufferedInputStream(client.getInputStream(), 32 * 1024)
-        val output = BufferedOutputStream(client.getOutputStream(), 64 * 1024)
+        val output = Response(Outlet(client.getOutputStream()).also { outlets[client] = it })
+        // Pour tous les en-têtes ensemble : `soTimeout` ne borne que l'attente entre deux octets,
+        // et un octet toutes les 19 secondes tenait un fil pendant des jours.
+        val deadline = elapsed() + HEADER_TIMEOUT_MS
 
-        val requestLine = readLine(input) ?: return
+        val requestLine = readLine(input, deadline) ?: return
         val parts = requestLine.split(' ')
         if (parts.size < 2) { sendText(output, 400, "Requête invalide"); return }
         val method = parts[0].uppercase()
@@ -289,7 +316,7 @@ class HttpShareServer(
         var headerBytes = requestLine.length
         var headerLines = 0
         while (true) {
-            val line = readLine(input) ?: break
+            val line = readLine(input, deadline) ?: break
             if (line.isEmpty()) break
             headerBytes += line.length
             headerLines++
@@ -325,8 +352,12 @@ class HttpShareServer(
         acquireAwake()
         try {
             route(method, path, query, headers, input, output, remote)
+        } catch (e: BodyTooLong) {
+            runCatching { sendJson(output, 413, """{"error":"Requête trop longue"}""") }
         } catch (e: Throwable) {
-            runCatching { sendText(output, 500, "Erreur interne : ${e.message}") }
+            // Réponse déjà commencée : on coupe. Le message s'ajouterait aux octets du fichier, et
+            // le navigateur le garderait au milieu en reprenant le téléchargement.
+            if (!output.started) runCatching { sendText(output, 500, "Erreur interne : ${e.message}") }
         } finally {
             releaseAwake()
         }
@@ -368,6 +399,11 @@ class HttpShareServer(
                 output, 403,
                 """{"error":"Requête refusée : elle ne vient pas de la page de partage."}"""
             )
+        }
+
+        // Sans longueur annoncée, les tailles de blocs seraient écrites au milieu du fichier.
+        if (headers["transfer-encoding"] != null) {
+            return sendJson(output, 411, """{"error":"Longueur requise"}""")
         }
 
         val code = hooks.accessCode()
@@ -511,24 +547,30 @@ class HttpShareServer(
         return dirs
     }
 
-    private fun acquireAwake() {
-        if (awakeCount.getAndIncrement() > 0) return
-        runCatching {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-            val lock = wakeLock ?: pm.newWakeLock(
-                android.os.PowerManager.PARTIAL_WAKE_LOCK, "36fm:transfert"
-            ).also { it.setReferenceCounted(false); wakeLock = it }
-            // Délai de sûreté : un fil tué sans passer par son `finally` — le processus
-            // abattu en pleine réception — ne doit pas laisser le processeur éveillé
-            // jusqu'au prochain redémarrage.
-            lock.acquire(WAKE_MAX_MS)
-        }
+    // Compteur et verrou changent ensemble : une requête qui finit ne relâche pas le verrou
+    // qu'une autre vient de prendre.
+    private fun acquireAwake() = synchronized(this) { awakeCount++; armAwake() }
+
+    private fun releaseAwake() = synchronized(this) {
+        if (--awakeCount == 0) runCatching { if (wakeLock.isHeld) wakeLock.release() }
     }
 
-    private fun releaseAwake() {
-        if (awakeCount.decrementAndGet() > 0) return
-        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+    /**
+     * Repousse l'échéance du verrou tant que des octets passent : il expirait au bout de trente
+     * minutes, au milieu des envois plus longs. Une vidéo en pause, elle, laisse dormir.
+     */
+    private fun keepAwake() {
+        if (elapsed() - awakeSince > WAKE_MAX_MS / 3) synchronized(this) { if (awakeCount > 0) armAwake() }
     }
+
+    private fun armAwake() {
+        // Délai de sûreté : un fil tué sans passer par son `finally` — le processus abattu en
+        // pleine réception — ne doit pas laisser le processeur éveillé.
+        runCatching { wakeLock.acquire(WAKE_MAX_MS) }
+        awakeSince = elapsed()
+    }
+
+    private fun elapsed() = android.os.SystemClock.elapsedRealtime()
 
     private fun canonical(f: File): File = runCatching { File(f.canonicalPath) }.getOrDefault(f)
 
@@ -641,9 +683,12 @@ class HttpShareServer(
         if (!dir.isDirectory) return sendJson(output, 404, """{"error":"Dossier introuvable"}""")
         val root = ownerRoot(dir) ?: return sendJson(output, 403, """{"error":"Chemin refusé"}""")
         val children = dir.listFiles()?.filterNot { it.name.startsWith(".") } ?: emptyList()
-        val sorted = children.sortedWith(
-            compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
-        )
+        // Attributs lus une fois par fichier, avant le tri : `isDirectory` interroge le disque, et
+        // le tri le demandait 240 000 fois pour 10 000 photos.
+        class Row(val file: File) { val isDir = file.isDirectory; val key = file.name.lowercase() }
+        val sorted = children.map { Row(it) }
+            .sortedWith(compareByDescending<Row> { it.isDir }.thenBy { it.key })
+            .map { it.file }
 
         val sb = StringBuilder()
         sb.append("""{"view":"dir","path":"${esc(dir.absolutePath)}","name":"${esc(dir.name)}",""")
@@ -799,10 +844,7 @@ class HttpShareServer(
      */
     private fun move(headers: Map<String, String>, input: InputStream, output: OutputStream) {
         manageRefusal(headers)?.let { return sendJson(output, 403, """{"error":"${esc(it)}"}""") }
-        if (bodyTooLarge(headers, 64 * 1024)) {
-            return sendJson(output, 413, """{"error":"Trop d'éléments en une fois"}""")
-        }
-        val raw = String(readBody(input, headers, 64 * 1024), Charsets.UTF_8)
+        val raw = String(readBody(input, headers, MAX_LIST_BODY), Charsets.UTF_8)
         val destRaw = parseAll(raw, "dest").firstOrNull()
             ?: return sendJson(output, 400, """{"error":"Destination manquante"}""")
         val dest = resolve(destRaw) ?: return sendJson(output, 403, """{"error":"Destination refusée"}""")
@@ -828,7 +870,7 @@ class HttpShareServer(
         val renamed = sources.count { src ->
             src.parentFile?.absolutePath != dest.absolutePath && File(dest, src.name).exists()
         }
-        val result = FileOperations.copyOrMove(sources, dest, move = true)
+        val result = FileOperations.copyOrMove(sources, dest, move = true) { keepAwake() }
         errors += result.failed
 
         val sb = StringBuilder()
@@ -854,7 +896,10 @@ class HttpShareServer(
 
         // Requête de plage : indispensable pour qu'une vidéo se lise dans le navigateur
         // et pour reprendre un téléchargement interrompu.
-        val range = headers["range"]
+        // Sans `ETag`, le navigateur ne peut pas savoir si le fichier a changé : il repartait de
+        // zéro après une coupure.
+        val etag = etagOf(file)
+        val range = headers["range"]?.takeIf { headers["if-range"].let { v -> v == null || v == etag } }
         var start = 0L
         var end = length - 1
         var partial = false
@@ -898,7 +943,8 @@ class HttpShareServer(
         val head = mutableListOf(
             "Content-Type: $mime",
             "Content-Disposition: $disposition; filename*=UTF-8''${urlEncode(file.name)}",
-            "Accept-Ranges: bytes"
+            "Accept-Ranges: bytes",
+            "ETag: $etag"
         )
         if (partial) head += "Content-Range: bytes $start-$end/$length"
         sendHeaders(output, if (partial) 206 else 200, count, head)
@@ -912,17 +958,20 @@ class HttpShareServer(
                 if (read <= 0) break
                 output.write(buffer, 0, read)
                 remaining -= read
+                keepAwake()
             }
         }
         output.flush()
     }
+
+    private fun etagOf(file: File) = "\"%x-%x\"".format(file.lastModified(), file.length())
 
     private fun downloadHead(query: Map<String, String>, output: OutputStream) {
         val file = resolve(query["path"]) ?: return sendStatus(output, 403)
         if (!file.isFile) return sendStatus(output, 404)
         sendHeaders(
             output, 200, file.length(),
-            listOf("Content-Type: ${guessMime(file.name)}", "Accept-Ranges: bytes")
+            listOf("Content-Type: ${guessMime(file.name)}", "Accept-Ranges: bytes", "ETag: ${etagOf(file)}")
         )
         output.flush()
     }
@@ -944,7 +993,8 @@ class HttpShareServer(
             var sample = 1
             while (bounds.outWidth / sample > 320 || bounds.outHeight / sample > 320) sample *= 2
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bmp: Bitmap = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@runCatching null
+            val bmp: Bitmap = BitmapFactory.decodeFile(file.absolutePath, opts)?.let { Thumbnails.upright(file, it) }
+                ?: return@runCatching null
             val out = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.JPEG, 70, out)
             bmp.recycle()
@@ -976,11 +1026,13 @@ class HttpShareServer(
         )
         val chunked = ChunkedOutputStream(output)
         val ok = runCatching {
-            ZipOutputStream(BufferedOutputStream(chunked, 64 * 1024)).use { zos ->
-                val base = dir.absolutePath
-                addToZip(zos, dir, base, 0)
-                zos.finish()
-            }
+            val children = dir.listFiles() ?: throw java.io.IOException("dossier illisible")
+            // La corbeille d'Android et les fichiers en cours d'écriture : la page ne les montre pas.
+            FileOperations.zipTo(
+                children.toList(), chunked, tolerant = true,
+                accept = { !it.name.startsWith(".trashed-") && !it.name.startsWith(".pending-") },
+                onBytes = { keepAwake() }
+            )
         }.isSuccess
         // En cas d'échec on ne clôt PAS le flux : la connexion se ferme brutalement et
         // le navigateur signale un téléchargement interrompu. Terminer proprement
@@ -991,34 +1043,19 @@ class HttpShareServer(
         }
     }
 
-    private fun addToZip(zos: ZipOutputStream, file: File, base: String, depth: Int) {
-        if (depth > 24) return
-        // Pas de traversée de lien symbolique : /sdcard pointant sur lui-même
-        // produirait une archive infinie.
-        if (FileOperations.isSymlink(file)) return
-        if (file.isDirectory) {
-            file.listFiles()?.forEach { addToZip(zos, it, base, depth + 1) }
-        } else {
-            val name = file.absolutePath.removePrefix(base).trimStart('/')
-            if (name.isEmpty()) return
-            runCatching {
-                zos.putNextEntry(ZipEntry(name))
-                FileInputStream(file).use { it.copyTo(zos, 64 * 1024) }
-                zos.closeEntry()
-            }
-        }
-    }
-
     private fun mkdir(input: InputStream, headers: Map<String, String>, output: OutputStream) {
         if (!hooks.config().allowUpload) return sendJson(output, 403, """{"error":"Écriture désactivée"}""")
         val body = parseQuery(String(readBody(input, headers, 8192), Charsets.UTF_8))
         val parent = resolve(body["path"]) ?: return sendJson(output, 403, """{"error":"Chemin refusé"}""")
-        val name = sanitizeName(body["name"].orEmpty())
+        val asked = body["name"].orEmpty()
+        if (hasSeparator(asked)) return sendJson(output, 400, SEPARATOR_REFUSED)
+        val name = sanitizeName(asked)
         if (name.isBlank()) return sendJson(output, 400, """{"error":"Nom invalide"}""")
-        val dir = File(parent, name)
-        return if (dir.exists()) sendJson(output, 409, """{"error":"Ce dossier existe déjà"}""")
-        else if (dir.mkdirs()) sendJson(output, 200, """{"ok":true}""")
-        else sendJson(output, 500, """{"error":"Création impossible"}""")
+        val taken = File(parent, name).exists()
+        return FileOperations.newFolder(parent, name).fold(
+            { sendJson(output, 200, """{"ok":true}""") },
+            { e -> sendJson(output, if (taken) 409 else 500, """{"error":"${esc(e.message ?: "Création impossible")}"}""") }
+        )
     }
 
     // ------------------------------------------------------------------
@@ -1026,10 +1063,10 @@ class HttpShareServer(
     // ------------------------------------------------------------------
 
     /**
-     * Les deux seules routes **irréversibles** du serveur. Elles exigent, en plus de
+     * Renommer, déplacer, supprimer, et remplacer un fichier déjà là : les seules actions
+     * **irréversibles** du serveur. Elles exigent, en plus de
      * tout ce que traverse déjà une requête (barrières 1 à 6 du dossier de projet), un
-     * réglage explicitement activé sur le téléphone et un en-tête que seule notre page
-     * peut poser.
+     * réglage laissé ouvert sur le téléphone et un en-tête que seule notre page peut poser.
      *
      * @return le message d'erreur à renvoyer, ou null si la requête peut continuer.
      */
@@ -1043,7 +1080,7 @@ class HttpShareServer(
         // cette requête, quels que soient les en-têtes d'origine qu'elle parvient à
         // imiter. Le contrôle d'origine reste la barrière principale ; celle-ci ne coûte
         // rien et ferme le cas des navigateurs anciens qui n'envoient ni
-        // `Sec-Fetch-Site` ni `Origin`. Elle n'est exigée que sur ces deux routes :
+        // `Sec-Fetch-Site` ni `Origin`. Elle n'est exigée que pour ces actions :
         // ailleurs, refuser les clients non navigateurs casserait les gestionnaires de
         // téléchargement.
         if (headers["x-fm36"] != "1") {
@@ -1053,24 +1090,22 @@ class HttpShareServer(
     }
 
     /**
-     * `readBody` s'arrête au budget donné **sans le dire** : le corps revient tronqué.
-     * Sur une route destructrice, c'est inacceptable — « /sdcard/Photos/vacances2024.jpg »
-     * amputé de sa fin donne « /sdcard/Photos/vacances », qui peut exister et désigner
-     * tout autre chose. Un corps trop long est donc refusé, jamais deviné.
+     * `sanitizeName` ne garde que ce qui suit la dernière barre : « Facture 12/2025.pdf » devenait
+     * « 2025.pdf », annoncé comme un succès.
      */
-    private fun bodyTooLarge(headers: Map<String, String>, max: Int): Boolean =
-        (headers["content-length"]?.toLongOrNull() ?: 0L) > max
+    private fun hasSeparator(name: String) = name.contains('/') || name.contains('\\')
 
     private fun renameEntry(headers: Map<String, String>, input: InputStream, output: OutputStream) {
         manageRefusal(headers)?.let { return sendJson(output, 403, """{"error":"${esc(it)}"}""") }
-        if (bodyTooLarge(headers, 8192)) return sendJson(output, 413, """{"error":"Requête trop longue"}""")
         val body = parseQuery(String(readBody(input, headers, 8192), Charsets.UTF_8))
         val target = resolve(body["path"]) ?: return sendJson(output, 403, """{"error":"Chemin refusé"}""")
         if (!target.exists()) return sendJson(output, 404, """{"error":"Introuvable"}""")
         if (isSharedRoot(target)) {
             return sendJson(output, 403, """{"error":"Un volume partagé lui-même ne peut pas être renommé"}""")
         }
-        val name = sanitizeName(body["name"].orEmpty())
+        val asked = body["name"].orEmpty()
+        if (hasSeparator(asked)) return sendJson(output, 400, SEPARATOR_REFUSED)
+        val name = sanitizeName(asked)
         if (name.isBlank()) return sendJson(output, 400, """{"error":"Nom invalide"}""")
         // Un nom commençant par un point est refusé, pas assaini : le listage masque les
         // fichiers cachés, si bien qu'un renommage accepté ferait disparaître l'entrée
@@ -1078,8 +1113,8 @@ class HttpShareServer(
         if (name.startsWith(".")) {
             return sendJson(output, 400, """{"error":"Un nom commençant par un point serait masqué"}""")
         }
-        // `FileOperations.rename` refuse à nouveau le séparateur et la cible existante :
-        // la même règle appliquée au navigateur et à l'application.
+        // `FileOperations.rename` refuse à nouveau la cible existante : la même règle appliquée
+        // au navigateur et à l'application.
         return FileOperations.rename(target, name).fold(
             { renamed -> sendJson(output, 200, """{"ok":true,"name":"${esc(renamed.name)}"}""") },
             { e -> sendJson(output, 409, """{"error":"${esc(e.message ?: "Renommage impossible")}"}""") }
@@ -1093,10 +1128,7 @@ class HttpShareServer(
      */
     private fun deleteEntry(headers: Map<String, String>, input: InputStream, output: OutputStream) {
         manageRefusal(headers)?.let { return sendJson(output, 403, """{"error":"${esc(it)}"}""") }
-        if (bodyTooLarge(headers, 64 * 1024)) {
-            return sendJson(output, 413, """{"error":"Trop d'éléments en une fois"}""")
-        }
-        val raw = String(readBody(input, headers, 64 * 1024), Charsets.UTF_8)
+        val raw = String(readBody(input, headers, MAX_LIST_BODY), Charsets.UTF_8)
         val paths = parseAll(raw, "path")
         if (paths.isEmpty()) return sendJson(output, 400, """{"error":"Aucun élément à supprimer"}""")
         if (paths.size > MAX_DELETE) {
@@ -1145,56 +1177,108 @@ class HttpShareServer(
         // Chemin relatif : l'envoi d'un dossier entier donne « photos/2026/img.jpg ».
         // Les dossiers intermédiaires sont créés, chaque segment assaini séparément.
         val rel = query["rel"].orEmpty()
-        val mode = query["mode"].orEmpty()
+        // Remplacer détruit la version du téléphone : il faut la même autorisation que supprimer.
+        // Sans elle, le fichier est déposé à côté (« budget (1).xlsx »).
+        val replace = query["mode"] == MODE_REPLACE && manageRefusal(headers) == null
         // La taille du fichier, annoncée par le navigateur. `Content-Length` porterait
         // sur la requête entière, enveloppe multipart comprise : l'écran de partage
         // afficherait « 2,3 Ko » pour un fichier de 2 Ko, et la barre de progression
         // n'atteindrait jamais tout à fait la fin.
         val announced = query["size"]?.toLongOrNull()?.takeIf { it >= 0 } ?: -1L
+        val modified = query["mtime"]?.toLongOrNull() ?: 0L
 
         val saved = mutableListOf<String>()
+        var replaced = false
+        val attempt = takeOver(query["id"].orEmpty(), input)
         val result = runCatching {
             MultipartReader(input, boundary).forEachFilePart { filename, stream ->
-                val target = uploadTarget(dir, rel, filename, mode)
-                    ?: throw IllegalArgumentException("Nom de fichier refusé")
-                // En « remplacer », le fichier n'est écrit sous son vrai nom qu'une fois
-                // complet : une coupure au milieu détruirait la version du téléphone
-                // sans rien livrer à la place.
-                val temporary = mode == MODE_REPLACE && target.exists()
-                val writing = if (temporary)
-                    FileOperations.uniqueTarget(target.parentFile!!, "." + target.name + ".36fm-part")
-                else target
-                val id = hooks.onIncomingStart(target.name, announced, "Ordinateur")
-                var written = 0L
-                try {
-                    FileOutputStream(writing).use { fos ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = stream.read(buffer)
-                            if (n <= 0) break
-                            fos.write(buffer, 0, n)
-                            written += n
-                            hooks.onIncomingProgress(id, written)
-                        }
-                    }
-                    if (temporary) {
-                        if (!target.delete() || !writing.renameTo(target)) {
-                            throw IllegalStateException("Remplacement impossible")
-                        }
-                    }
-                    hooks.onIncomingDone(id, target, null)
-                    saved += target.name
-                } catch (e: Exception) {
-                    runCatching { writing.delete() }
-                    hooks.onIncomingDone(id, null, e.message)
-                    throw e
-                }
+                val target = uploadTarget(dir, rel, filename, replace)
+                    ?: throw IllegalArgumentException("Nom refusé, ou déjà en cours d'envoi")
+                replaced = replace && target.isFile
+                saved += receive(target, replaced, stream, announced, exact = false, "Ordinateur", modified).name
             }
         }
-        if (result.isFailure) {
-            return sendJson(output, 500, """{"error":"${esc(result.exceptionOrNull()?.message ?: "Envoi interrompu")}"}""")
+        attempt?.let { it.over.countDown(); attempts.remove(it.id, it) }
+        result.exceptionOrNull()?.let { e ->
+            val status = if (e is IllegalArgumentException) 400 else 500
+            return sendJson(output, status, """{"error":"${esc(e.message ?: "Envoi interrompu")}"}""")
         }
-        sendJson(output, 200, """{"ok":true,"count":${saved.size}}""")
+        // Le nom et le geste réels : la page affichait « Remplacé » pour un fichier posé à côté.
+        sendJson(
+            output, 200, """{"ok":true,"count":${saved.size},"name":"${esc(saved.lastOrNull().orEmpty())}","replaced":$replaced}"""
+        )
+    }
+
+    /** Un envoi du navigateur, sous le numéro que la page lui a donné. */
+    private class Attempt(val id: String, val input: InputStream) {
+        val over = java.util.concurrent.CountDownLatch(1)
+    }
+
+    private val attempts = java.util.concurrent.ConcurrentHashMap<String, Attempt>()
+
+    /**
+     * Le même fichier, renvoyé après une connexion perdue. Un Wi-Fi qui change de bande coupe sans
+     * prévenir : l'essai d'avant attendait la suite trois minutes en gardant le nom, et le nouveau
+     * devenait « film (1).mp4 ». On le ferme, et on lui laisse le temps de rendre la place.
+     */
+    private fun takeOver(id: String, input: InputStream): Attempt? {
+        if (id.isBlank() || id.length > 40) return null
+        val attempt = Attempt(id, input)
+        attempts.put(id, attempt)?.let { old ->
+            runCatching { old.input.close() }
+            old.over.await(3, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        return attempt
+    }
+
+    /**
+     * Réserve [name] dans [dir], ou « name (1) » s'il est pris. À rendre avec [receive].
+     * @return null si [replace] vise un fichier qu'un autre envoi est en train d'écrire.
+     */
+    private fun claim(dir: File, name: String, replace: Boolean = false): File? = synchronized(claimed) {
+        val target = if (replace) File(dir, name) else FileOperations.uniqueTarget(dir, name, claimed)
+        target.takeIf { claimed.add(it.path.lowercase()) }
+    }
+
+    /**
+     * Enregistre un fichier reçu sous [target], réservé par [claim]. Il n'existe sous son nom
+     * qu'une fois complet : coupé au milieu, l'ancienne version reste, et rien d'autre.
+     *
+     * @param replace écrase [target]. Faux : un fichier apparu entre-temps sous ce nom est gardé, et
+     *   le nouveau se pose à côté.
+     * @param announced taille annoncée, -1 si inconnue ; [exact] : la connexion en livre autant.
+     * @param modified date du fichier d'origine, 0 si inconnue.
+     * @return le fichier écrit.
+     */
+    private fun receive(
+        target: File, replace: Boolean, input: InputStream, announced: Long, exact: Boolean, from: String,
+        modified: Long, tick: () -> Unit = {}
+    ): File {
+        val id = hooks.onIncomingStart(target.name, announced, from)
+        try {
+            val written = FileOperations.writeWhole(target, replace = replace) { out ->
+                val buffer = ByteArray(64 * 1024)
+                var written = 0L
+                while (!exact || written < announced) {
+                    val want = if (exact) minOf(buffer.size.toLong(), announced - written).toInt() else buffer.size
+                    val n = input.read(buffer, 0, want)
+                    if (n <= 0) { if (exact) throw java.io.EOFException("Connexion interrompue") else break }
+                    out.write(buffer, 0, n)
+                    written += n
+                    keepAwake()
+                    tick()
+                    hooks.onIncomingProgress(id, written)
+                }
+            }
+            if (modified > 0) written.setLastModified(modified)
+            hooks.onIncomingDone(id, null)
+            return written
+        } catch (e: Exception) {
+            hooks.onIncomingDone(id, e.message ?: "Réception interrompue")
+            throw e
+        } finally {
+            synchronized(claimed) { claimed.remove(target.path.lowercase()) }
+        }
     }
 
     /**
@@ -1202,31 +1286,27 @@ class HttpShareServer(
      * l'utilisateur a répondu si un fichier du même nom existe déjà.
      *
      * @param rel chemin relatif au dossier visé, vide pour un fichier isolé.
-     * @param mode [MODE_REPLACE] pour écraser ; sinon un nom libre est choisi, ce qui
-     * est le comportement historique et ne détruit jamais rien.
+     * @param replace écrase le fichier présent ; sinon un nom libre est choisi, ce qui ne
+     * détruit jamais rien.
      * @return null si le chemin est refusé — l'appelant doit traiter cela comme une
      * erreur, jamais comme une invitation à écrire ailleurs.
      */
-    private fun uploadTarget(dir: File, rel: String, filename: String, mode: String): File? {
-        val segments = if (rel.isNotBlank()) SafeName.relative(rel)
-        else listOf(sanitizeName(filename)).filter { it.isNotBlank() }
-        if (segments.isEmpty()) return null
+    private fun uploadTarget(dir: File, rel: String, filename: String, replace: Boolean): File? {
+        val wanted = requested(dir, rel, filename) ?: return null
+        val parent = wanted.parentFile!!
+        // Regardé deux fois : un autre fichier du même dossier vient peut-être de le créer.
+        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) return null
+        // Un dossier porte déjà ce nom : il n'est pas question de l'écraser.
+        return claim(parent, wanted.name, replace && !wanted.isDirectory)
+    }
 
-        val parent = if (segments.size == 1) dir
-        else File(dir, segments.dropLast(1).joinToString(File.separator))
+    /** Emplacement demandé par le navigateur, sous un nom sûr et accepté par le support ; null s'il est refusé. */
+    private fun requested(dir: File, rel: String, name: String): File? {
+        val path = if (rel.isNotBlank()) SafeName.relative(rel).joinToString(File.separator) else sanitizeName(name)
+        if (path.isBlank()) return null
         // Ceinture et bretelles : `SafeName.relative` refuse déjà toute remontée, mais
-        // le dossier calculé repasse quand même par le confinement.
-        if (resolve(parent.absolutePath) == null) return null
-        if (!parent.isDirectory && !parent.mkdirs()) return null
-
-        val name = segments.last()
-        val existing = File(parent, name)
-        return when {
-            // Un dossier porte déjà ce nom : il n'est pas question de l'écraser.
-            existing.isDirectory -> FileOperations.uniqueTarget(parent, name)
-            mode == MODE_REPLACE -> existing
-            else -> FileOperations.uniqueTarget(parent, name)
-        }
+        // le chemin calculé repasse quand même par le confinement.
+        return File(dir, FileOperations.storableName(dir, path)).takeIf { resolve(it.absolutePath) != null }
     }
 
     /**
@@ -1240,26 +1320,32 @@ class HttpShareServer(
      */
     private fun precheck(headers: Map<String, String>, input: InputStream, output: OutputStream) {
         if (!hooks.config().allowUpload) return sendJson(output, 403, """{"error":"Écriture désactivée"}""")
-        if (bodyTooLarge(headers, 8192)) return sendJson(output, 413, """{"error":"Requête trop longue"}""")
         val body = parseQuery(String(readBody(input, headers, 8192), Charsets.UTF_8))
         val dir = resolve(body["path"]) ?: return sendJson(output, 403, """{"error":"Chemin refusé"}""")
         if (!dir.isDirectory) return sendJson(output, 404, """{"error":"Dossier introuvable"}""")
 
-        val rel = body["rel"].orEmpty()
-        val segments = if (rel.isNotBlank()) SafeName.relative(rel)
-        else listOf(sanitizeName(body["name"].orEmpty())).filter { it.isNotBlank() }
-        if (segments.isEmpty()) return sendJson(output, 400, """{"error":"Nom invalide"}""")
+        // Dit avant l'envoi : ensuite, le navigateur ne verrait qu'une connexion perdue.
+        FileOperations.readOnlyReason(dir)?.let { return sendJson(output, 403, """{"error":"${esc(it)}"}""") }
 
-        val target = File(dir, segments.joinToString(File.separator))
-        if (resolve(target.absolutePath) == null) return sendJson(output, 403, """{"error":"Chemin refusé"}""")
+        val target = requested(dir, body["rel"].orEmpty(), body["name"].orEmpty())
+            ?: return sendJson(output, 400, """{"error":"Nom refusé"}""")
         val size = body["size"]?.toLongOrNull() ?: -1L
+        val sent = body["mtime"]?.toLongOrNull() ?: 0L
 
         val state = when {
             !target.exists() -> "absent"
             // Un dossier du même nom : rien à comparer, et rien à remplacer.
             target.isDirectory -> "directory"
-            size >= 0 && target.length() == size -> "same"
+            size >= 0 && target.length() == size && !newer(sent, target.lastModified()) -> "same"
             else -> "different"
+        }
+        // La place se vérifie avant : en cours d'envoi, le navigateur ne verrait que « Connexion
+        // perdue », après des gigaoctets pour rien. 0 = volume qui ne répond pas : on laisse essayer.
+        val free = dir.usableSpace
+        if (state != "same" && size > 0 && free in 1 until size) {
+            return sendJson(
+                output, 507, """{"error":"Place insuffisante : ${Formatters.size(free)} libres sur le téléphone"}"""
+            )
         }
         // Musique et vidéo : deux tailles voisines ne disent pas si c'est le même morceau.
         // La durée, si — et c'est souvent elle qui tranche entre deux encodages d'un même
@@ -1273,6 +1359,16 @@ class HttpShareServer(
             """{"state":"$state","size":${if (target.isFile) target.length() else -1},""" +
                 """"mtime":${target.lastModified()},"media":$media,"duration":$duration}"""
         )
+    }
+
+    /**
+     * Vrai si l'ordinateur a une version plus récente. Un chiffre corrigé dans un texte ne change pas
+     * sa taille : sans la date, la page le disait déjà présent et ne l'envoyait pas. Une carte SD
+     * arrondit les dates à deux secondes et peut les décaler d'une heure pile au changement d'heure.
+     */
+    private fun newer(sent: Long, kept: Long): Boolean {
+        val ahead = sent - kept
+        return ahead > 2_000 && abs(ahead - 3_600_000) > 2_000
     }
 
     /** Durée d'un fichier audio ou vidéo, en millisecondes ; -1 si illisible. */
@@ -1300,34 +1396,39 @@ class HttpShareServer(
         output: OutputStream,
         remote: String
     ) {
-        val body = parseQuery(String(readBody(input, headers, 64 * 1024), Charsets.UTF_8))
+        val body = parseQuery(String(readBody(input, headers, MAX_LIST_BODY), Charsets.UTF_8))
         val names = body["names"].orEmpty()
             .split('\n')
-            .map { it.trim() }
+            // Le nom sous lequel le fichier sera enregistré, et non celui qui est annoncé :
+            // « photo.jpg/../jeu.apk » s'affichait tel quel et arrivait en « jeu.apk ».
+            .map { sanitizeName(it.trim()) }
             .filter { it.isNotBlank() }
             // Bornes sur des données venues du réseau : le nom de l'appareil et la
             // liste de fichiers sont affichés tels quels dans la boîte de dialogue.
             // Sans limite, un appareil hostile la rendait illisible — donc impossible
             // à refuser.
-            .take(MAX_OFFER_FILES)
-            // 300 caractères et non 120 : sanitizeName ramène ensuite les deux côtés
-            // à 200 octets. Tronquer plus court ici faisait échouer la comparaison de
-            // pushSend, et tout fichier au nom un peu long était refusé.
-            .map { it.take(300) }
+            .take(ShareConfig.MAX_OFFER_FILES + 1)
         if (names.isEmpty()) return sendJson(output, 400, """{"error":"Aucun fichier"}""")
+        val total = body["size"]?.toLongOrNull() ?: 0L
+        // Refusé d'emblée : ramenée au maximum, la proposition était acceptée puis coupée en route.
+        if (names.size > ShareConfig.MAX_OFFER_FILES || total !in 0..ShareConfig.MAX_OFFER_BYTES) {
+            return sendJson(
+                output, 413, """{"error":"au plus ${ShareConfig.MAX_OFFER_FILES} fichiers et """ +
+                    """${Formatters.size(ShareConfig.MAX_OFFER_BYTES)} par envoi"}"""
+            )
+        }
 
         val offer = ShareOffer(
             id = java.util.UUID.randomUUID().toString(),
             fromName = body["from"].orEmpty().take(60).ifBlank { "Appareil inconnu" },
             fromAddress = remote,
             fileNames = names,
-            totalBytes = (body["size"]?.toLongOrNull() ?: 0L).coerceIn(0, MAX_OFFER_BYTES),
+            totalBytes = total,
             createdAt = System.currentTimeMillis()
         )
-        if (!hooks.onOfferReceived(offer)) {
-            return sendJson(output, 429, """{"error":"Trop de propositions en attente"}""")
-        }
-        sendJson(output, 200, """{"id":"${esc(offer.id)}"}""")
+        hooks.onOfferReceived(offer)?.let { return sendJson(output, 429, """{"error":"${esc(it)}"}""") }
+        // Combien de fichiers ont été retenus : une version à venir peut en permettre plus, ou moins.
+        sendJson(output, 200, """{"id":"${esc(offer.id)}","files":${names.size}}""")
     }
 
     private fun pushState(query: Map<String, String>, output: OutputStream) {
@@ -1365,7 +1466,7 @@ class HttpShareServer(
         val name = sanitizeName(query["name"].orEmpty())
         if (name.isBlank()) return sendJson(output, 400, """{"error":"Nom invalide"}""")
         // Le nom doit figurer dans la liste montrée à l'utilisateur.
-        if (offer.fileNames.none { sanitizeName(it) == name }) {
+        if (name !in offer.fileNames) {
             return sendJson(output, 403, """{"error":"Fichier non annoncé"}""")
         }
         val total = headers["content-length"]?.toLongOrNull() ?: -1L
@@ -1391,35 +1492,20 @@ class HttpShareServer(
             offer.release(total)
             return sendJson(output, 500, """{"error":"Dossier de réception inaccessible"}""")
         }
-        val target = try {
-            FileOperations.uniqueTarget(dir, name)
-        } catch (e: Exception) {
-            offer.release(total)
-            return sendJson(output, 500, """{"error":"Destination inutilisable"}""")
-        }
-        val id = hooks.onIncomingStart(target.name, total, offer.fromName)
         try {
-            FileOutputStream(target).use { fos ->
-                val buffer = ByteArray(64 * 1024)
-                var remaining = total
-                while (remaining > 0) {
-                    val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                    if (n <= 0) throw java.io.EOFException("Connexion interrompue")
-                    fos.write(buffer, 0, n)
-                    remaining -= n
-                    hooks.onIncomingProgress(id, total - remaining)
-                }
-            }
-            offer.touch()
-            hooks.onIncomingDone(id, target, null)
+            receive(
+                claim(dir, FileOperations.storableName(dir, name))!!, false, input, total, exact = true, offer.fromName,
+                query["mtime"]?.toLongOrNull() ?: 0L,
+                // Pendant un fichier de plus de trente minutes, la proposition était oubliée, et la
+                // suite refusée.
+                tick = offer::touch
+            )
             // Dernier fichier annoncé : la proposition ne sert plus à rien et ne doit
             // pas rester un droit d'écriture dormant.
             if (offer.isComplete) hooks.closeOffer(offer.id)
             sendJson(output, 200, """{"ok":true}""")
         } catch (e: Exception) {
-            runCatching { target.delete() }
             offer.release(total)
-            hooks.onIncomingDone(id, null, e.message)
             sendJson(output, 500, """{"error":"${esc(e.message ?: "Réception interrompue")}"}""")
         }
     }
@@ -1431,9 +1517,10 @@ class HttpShareServer(
     // ------------------------------------------------------------------
 
     /** Lit une ligne terminée par CRLF sans jamais lire au-delà — le corps doit rester intact. */
-    private fun readLine(input: InputStream): String? {
+    private fun readLine(input: InputStream, deadline: Long): String? {
         val buf = ByteArrayOutputStream(128)
         while (true) {
+            if (elapsed() > deadline) throw java.net.SocketTimeoutException("Requête trop lente")
             val b = input.read()
             if (b == -1) return if (buf.size() == 0) null else buf.toString("UTF-8")
             if (b == '\n'.code) {
@@ -1446,20 +1533,48 @@ class HttpShareServer(
         }
     }
 
+    private class BodyTooLong : java.io.IOException()
+
+    /**
+     * Corps entier, ou erreur : jamais un morceau pris pour le tout. Sur une route destructrice,
+     * « /sdcard/Photos/vacances2024.jpg » amputé de sa fin donne « /sdcard/Photos/vacances », qui
+     * peut exister et désigner tout autre chose.
+     */
     private fun readBody(input: InputStream, headers: Map<String, String>, max: Int): ByteArray {
         // toLongOrNull : un corps de 2 Gio ou plus débordait un Int, donnait null,
         // et la requête passait pour vide au lieu d'être refusée.
-        val length = headers["content-length"]?.toLongOrNull() ?: return ByteArray(0)
-        if (length <= 0) return ByteArray(0)
-        val size = length.coerceAtMost(max.toLong()).toInt()
-        val out = ByteArray(size)
+        val length = headers["content-length"]?.toLongOrNull() ?: 0L
+        if (length > max) throw BodyTooLong()
+        val out = ByteArray(length.coerceAtLeast(0).toInt())
+        val deadline = elapsed() + BODY_TIMEOUT_MS
         var read = 0
-        while (read < size) {
-            val n = input.read(out, read, size - read)
-            if (n <= 0) break
+        while (read < out.size) {
+            val n = input.read(out, read, out.size - read)
+            if (n <= 0 || elapsed() > deadline) throw java.io.EOFException("Corps de requête incomplet")
             read += n
         }
-        return if (read == size) out else out.copyOf(read)
+        return out
+    }
+
+    /** Réponse en cours ; [started] : les en-têtes sont partis, il n'est plus temps d'envoyer une erreur. */
+    private class Response(val outlet: Outlet) : BufferedOutputStream(outlet, 64 * 1024) {
+        var started = false
+    }
+
+    /** Sortie vers le réseau, qui sait depuis quand l'appareil d'en face ne prend plus rien. */
+    private class Outlet(private val out: OutputStream) : OutputStream() {
+        /** Début de l'écriture en cours ; 0 quand rien n'attend. */
+        @Volatile var waitingSince = 0L
+            private set
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            waitingSince = android.os.SystemClock.elapsedRealtime()
+            try { out.write(b, off, len) } finally { waitingSince = 0L }
+        }
+
+        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+        override fun flush() = out.flush()
+        override fun close() = out.close()
     }
 
     private fun sendHeaders(
@@ -1468,6 +1583,7 @@ class HttpShareServer(
         contentLength: Long,
         extra: List<String> = emptyList()
     ) {
+        (output as? Response)?.started = true
         val sb = StringBuilder()
         sb.append("HTTP/1.1 $status ${statusText(status)}\r\n")
         if (contentLength >= 0) sb.append("Content-Length: $contentLength\r\n")
@@ -1595,9 +1711,10 @@ class HttpShareServer(
      * La requête provient-elle bien de la page servie par ce serveur ?
      *
      * Trois signaux, du plus fiable au plus ancien :
-     *  - `Sec-Fetch-Site` (tous les navigateurs à jour) : seuls `same-origin` et `none`
-     *    — une adresse tapée à la main — sont acceptés ;
-     *  - `Origin`, envoyé sur toute requête d'écriture : il doit désigner ce serveur ;
+     *  - `Sec-Fetch-Site` : `cross-site` est refusé. Les navigateurs ne l'envoient que vers une
+     *    adresse sécurisée, donc jamais vers `http://192.168.x.y` ;
+     *  - `Origin`, envoyé sur toute requête d'écriture : il doit désigner ce serveur. C'est lui
+     *    qui protège en pratique ;
      *  - `Referer` en dernier recours.
      *
      * Une requête sans aucun de ces en-têtes est acceptée : ce sont les clients non
@@ -1689,8 +1806,8 @@ class HttpShareServer(
         const val MAX_WORKERS = 12
         const val MAX_CONNECTIONS = 24
         const val MAX_PER_PEER = 8
-        const val MAX_OFFER_FILES = 200
-        const val MAX_OFFER_BYTES = 64L * 1024 * 1024 * 1024
+        /** Corps d'une liste de fichiers : mille noms longs et accentués. */
+        const val MAX_LIST_BODY = 512 * 1024
         /** Durée de vie d'une session de navigateur, alignée sur le Max-Age du cookie. */
         const val SESSION_MS = 24L * 60 * 60 * 1000
         /** RFC 2046 : 70 caractères. On laisse une marge, sans plus. */
@@ -1703,10 +1820,12 @@ class HttpShareServer(
         const val HEADER_TIMEOUT_MS = 20_000
         /** Attente maximale sur un corps ou une réponse, écran éteint compris. */
         const val BODY_TIMEOUT_MS = 180_000
-        /** Garde-fou du verrou de réveil, si un fil disparaît sans le relâcher. */
+        const val STALL_CHECK_MS = 30_000
+        /** Garde-fou du verrou de réveil, si un fil disparaît sans le relâcher ; voir [keepAwake]. */
         const val WAKE_MAX_MS = 30L * 60 * 1000
         /** Réponse de l'utilisateur à un conflit de nom : écraser le fichier présent. */
         const val MODE_REPLACE = "replace"
+        const val SEPARATOR_REFUSED = """{"error":"Un nom ne peut pas contenir de barre oblique"}"""
         /** Résultats rendus par une recherche web ; au-delà, la page invite à préciser. */
         const val MAX_SEARCH_RESULTS = 500
         /** Temps accordé à une recherche web avant de rendre ce qui a été trouvé. */

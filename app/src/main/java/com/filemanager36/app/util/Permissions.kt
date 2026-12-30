@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 
 object Permissions {
@@ -29,15 +30,12 @@ object Permissions {
         Manifest.permission.WRITE_EXTERNAL_STORAGE
     )
 
-    /** Intent vers l'écran système « Accès à tous les fichiers » (Android 11+). */
-    fun manageAllFilesIntent(context: Context): Intent {
-        return try {
-            Intent(
-                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:${context.packageName}")
-            )
-        } catch (e: Exception) {
-            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-        }
-    }
+    /** Écran système « Accès à tous les fichiers » (Android 11+), pour cette application. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    fun manageAllFilesIntent(context: Context) =
+        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
+
+    /** Fiche de l'application dans les réglages : elle existe partout. */
+    fun appSettingsIntent(context: Context) =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
 }

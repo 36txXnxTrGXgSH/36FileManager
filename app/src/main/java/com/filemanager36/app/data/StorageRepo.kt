@@ -1,5 +1,6 @@
 package com.filemanager36.app.data
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.os.Environment
@@ -85,11 +86,10 @@ object StorageRepo {
         return p.contains("usb") || p.contains("otg") || d.contains("usb") || d.contains("otg")
     }
 
+    // Méthode cachée, mais permise jusqu'à Android 10, seules versions où l'on s'en sert.
+    @SuppressLint("SoonBlockedPrivateApi")
     private fun volumeDirectory(v: StorageVolume): File? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            v.directory?.let { return it }
-        }
-        // Repli par réflexion pour les API < 30
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return v.directory
         return runCatching {
             val m = StorageVolume::class.java.getDeclaredMethod("getPath")
             m.isAccessible = true
@@ -111,15 +111,16 @@ object StorageRepo {
         )
     }
 
-    /** Liste le contenu d'un dossier, filtré et trié. */
+    /** Liste le contenu d'un dossier, filtré et trié ; null s'il est illisible, ce qui n'est pas « vide ». */
     fun list(
         dir: File,
         showHidden: Boolean,
         sortField: SortField,
         ascending: Boolean,
         foldersFirst: Boolean
-    ): List<FileItem> {
-        val raw = dir.listFiles() ?: return emptyList()
+    ): List<FileItem>? {
+        val raw = dir.listFiles()
+        if (raw == null || (raw.isEmpty() && FileOperations.closedByAndroid(dir))) return null
         val items = raw.asSequence()
             .filter { showHidden || !it.name.startsWith(".") }
             .map { f ->
@@ -133,7 +134,10 @@ object StorageRepo {
                     isHidden = f.name.startsWith("."),
                     // Les liens symboliques (/sdcard, /storage/self…) ne sont pas comptés :
                     // leur cible est déjà listée ailleurs.
-                    childCount = if (f.isDirectory && !link) (f.list()?.size ?: 0) else -1
+                    childCount = if (f.isDirectory && !link) {
+                        val n = f.list()?.size ?: -1
+                        if (n == 0 && FileOperations.closedByAndroid(f)) -1 else n
+                    } else -1
                 )
             }
             .toMutableList()
@@ -150,6 +154,10 @@ object StorageRepo {
         items.sortWith(comparator)
         return items
     }
+
+    /** Nom à montrer pour le dossier [path] : à la racine, celui du stockage, et non « 0 » ou « 1A2B-3C4D ». */
+    fun labelOf(path: String, volumes: List<StorageVolumeInfo>): String =
+        volumes.find { it.path == path }?.label ?: File(path).name.ifBlank { path }
 
     /** Segments cliquables du chemin courant, pour le fil d'Ariane. */
     fun breadcrumbs(path: String, volumes: List<StorageVolumeInfo>): List<Pair<String, String>> {

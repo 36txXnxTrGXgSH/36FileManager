@@ -21,19 +21,20 @@ object NetworkUtil {
      *
      * `MOBILE` et `TUNNEL` existent pour être **écartées**, pas classées en dernier.
      * Jusqu'à la 2.0.2 elles étaient simplement reléguées au rang 9 : Wi-Fi coupé et
-     * données mobiles actives, `localAddress()` renvoyait l'adresse de l'opérateur et le
+     * données mobiles actives, cette classe renvoyait l'adresse de l'opérateur et le
      * serveur de partage s'y liait — exactement ce que la documentation de
      * `HttpShareServer.start` interdit. Beaucoup d'opérateurs attribuent une IPv4 en
      * 10.x, que `isSiteLocalAddress` accepte : le second garde-fou ne rattrapait rien.
      */
-    private enum class Nic(val rank: Int) { WIFI(0), HOTSPOT(1), WIRED(2), OTHER(5), MOBILE(9), TUNNEL(9) }
+    private enum class Nic { WIFI, HOTSPOT, USB, OTHER, MOBILE, TUNNEL }
 
     private fun classify(name: String): Nic {
         val n = name.lowercase()
         return when {
             n.startsWith("wlan") -> Nic.WIFI
-            n.startsWith("ap") || n.startsWith("swlan") -> Nic.HOTSPOT
-            n.startsWith("eth") || n.startsWith("usb") || n.startsWith("rndis") -> Nic.WIRED
+            n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap") -> Nic.HOTSPOT
+            // Partage de connexion vers un ordinateur, par le câble USB.
+            n.startsWith("usb") || n.startsWith("rndis") || n.startsWith("ncm") -> Nic.USB
             // rmnet / ccmni / pdp : données mobiles selon les fabricants.
             n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("pdp") ||
                 n.startsWith("ppp") || n.startsWith("clat") -> Nic.MOBILE
@@ -43,8 +44,32 @@ object NetworkUtil {
         }
     }
 
-    /** Interfaces sur lesquelles il est acceptable d'ouvrir un serveur. */
-    private fun isBindable(kind: Nic) = kind != Nic.MOBILE && kind != Nic.TUNNEL
+    /**
+     * Interface sur laquelle il est acceptable d'ouvrir un serveur ?
+     *
+     * Android dit à quel réseau elle appartient : les données mobiles s'appellent parfois
+     * « eth0 ». Demander si le réseau *actif* est un Wi-Fi ne suffisait pas : à l'instant où le
+     * Wi-Fi tombe, il l'est encore, et le partage se rouvrait sur les données mobiles. Seuls le
+     * point d'accès du téléphone et son câble USB n'appartiennent à aucun réseau : là, le nom décide.
+     */
+    private fun isLocal(cm: ConnectivityManager, name: String): Boolean {
+        val kind = classify(name)
+        if (kind == Nic.MOBILE || kind == Nic.TUNNEL) return false
+        @Suppress("DEPRECATION")
+        val owner = cm.allNetworks.firstOrNull { cm.getLinkProperties(it)?.interfaceName == name }
+            ?: return kind != Nic.OTHER
+        val caps = cm.getNetworkCapabilities(owner) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    /** Interfaces du réseau local, la préférée d'abord. */
+    private fun localInterfaces(context: Context): List<NetworkInterface> = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback && isLocal(cm, it.name) }
+            .sortedBy { classify(it.name) }
+    }.getOrDefault(emptyList())
 
     /**
      * Adresse IPv4 sur laquelle **lier le serveur de partage**, ou null si l'appareil
@@ -53,51 +78,33 @@ object NetworkUtil {
      * depuis Internet, sur les secondes l'adresse n'est de toute façon pas joignable
      * depuis l'ordinateur du même salon.
      */
-    fun localAddress(): String? = addresses(bindableOnly = true).firstOrNull()
+    fun shareAddress(context: Context): String? = shareAddresses(context).firstOrNull()
 
-    /** Toutes les adresses IPv4 locales, à titre d'information. */
-    fun candidates(): List<String> = addresses(bindableOnly = false)
+    /** Toutes les adresses possibles pour le partage, la préférée d'abord. */
+    fun shareAddresses(context: Context): List<String> = localInterfaces(context)
+        .flatMap { it.inetAddresses.toList() }
+        // Privée, en plus : une adresse publique ne passe pas par la seule vertu de son interface.
+        .filter { it is Inet4Address && (it.isSiteLocalAddress || it.isLinkLocalAddress) }
+        .mapNotNull { it.hostAddress }
 
-    private fun addresses(bindableOnly: Boolean): List<String> = runCatching {
-        val found = mutableListOf<Pair<Int, String>>()
-        for (nif in NetworkInterface.getNetworkInterfaces().toList()) {
-            if (!nif.isUp || nif.isLoopback) continue
-            val kind = classify(nif.name)
-            if (bindableOnly && !isBindable(kind)) continue
-            for (addr in nif.inetAddresses.toList()) {
-                if (addr.isLoopbackAddress || addr !is Inet4Address) continue
-                // Une adresse liée doit aussi être privée : un opérateur qui exposerait
-                // une IPv4 publique sur une interface au nom inattendu ne doit pas
-                // passer par la seule vertu de son nom.
-                if (bindableOnly && !addr.isSiteLocalAddress && !addr.isLinkLocalAddress) continue
-                found += kind.rank to addr.hostAddress.orEmpty()
-            }
-        }
-        found.filter { it.second.isNotBlank() }.sortedBy { it.first }.map { it.second }
-    }.getOrDefault(emptyList())
+    /** Relié à un Wi-Fi, et non seulement à son propre point d'accès ou à un câble ? */
+    fun onWifi(context: Context): Boolean = localInterfaces(context).any { classify(it.name) == Nic.WIFI }
 
-    /** Adresse de diffusion associée à une adresse locale, pour la découverte UDP. */
-    fun broadcastAddresses(): List<InetAddress> = runCatching {
-        val out = mutableListOf<InetAddress>()
-        for (nif in NetworkInterface.getNetworkInterfaces().toList()) {
-            if (!nif.isUp || nif.isLoopback) continue
-            if (!isBindable(classify(nif.name))) continue
-            for (ia in nif.interfaceAddresses) {
-                ia.broadcast?.let { out += it }
-            }
-        }
+    /** [other] est-il sur le même réseau que notre adresse [own] ? */
+    fun isNeighbour(own: String, other: InetAddress): Boolean = runCatching {
+        val mine = InetAddress.getByName(own)
+        val prefix = NetworkInterface.getByInetAddress(mine).interfaceAddresses
+            .first { it.address == mine }.networkPrefixLength.toInt()
+        fun bits(a: InetAddress) = java.nio.ByteBuffer.wrap(a.address).int
+        other is Inet4Address && prefix > 0 && (bits(mine) xor bits(other)) ushr (32 - prefix) == 0
+    }.getOrDefault(false)
+
+    /** Adresses de diffusion des réseaux locaux, pour la découverte UDP. */
+    fun broadcastAddresses(context: Context): List<InetAddress> =
         // 255.255.255.255 en repli : certains routeurs ne relaient pas la diffusion
         // dirigée, mais laissent passer la diffusion limitée.
-        out + InetAddress.getByName("255.255.255.255")
-    }.getOrDefault(listOf(InetAddress.getByName("255.255.255.255")))
-
-    /** L'appareil est-il sur un réseau Wi-Fi ou filaire (et non sur les données mobiles) ? */
-    fun onLocalNetwork(context: Context): Boolean = runCatching {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-    }.getOrDefault(false)
+        localInterfaces(context).flatMap { nif -> nif.interfaceAddresses.mapNotNull { it.broadcast } } +
+            InetAddress.getByName("255.255.255.255")
 
     /** Nom lisible de l'appareil, affiché à l'autre bout. */
     fun deviceName(): String {

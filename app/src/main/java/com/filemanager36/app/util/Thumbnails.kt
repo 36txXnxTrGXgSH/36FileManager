@@ -3,15 +3,18 @@ package com.filemanager36.app.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -56,10 +59,19 @@ object Thumbnails {
 
     private fun key(file: File) = "${file.absolutePath}|${file.lastModified()}|${file.length()}"
 
-    fun cached(file: File): Bitmap? = cache.get(key(file))
+    /** Dernière clé connue de chaque fichier : retrouver sa vignette sans toucher au disque. */
+    private val keys = LruCache<String, String>(4096)
 
-    suspend fun load(context: Context, file: File, kind: FileKind): Bitmap? = withContext(Dispatchers.IO) {
-        val k = key(file)
+    /** Vignette déjà faite, ou rien. Sans accès au disque : appelable pendant l'affichage. */
+    fun peek(file: File): Bitmap? = keys.get(file.path)?.let { cache.get(it) }
+
+    /** Quatre décodages au plus : parcourir 200 vidéos d'un geste prenait tous les fils d'accès au disque. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val decoders = Dispatchers.IO.limitedParallelism(4)
+
+    suspend fun load(context: Context, file: File, kind: FileKind): Bitmap? = withContext(decoders) {
+        if (!file.isFile) return@withContext null
+        val k = key(file).also { keys.put(file.path, it) }
         cache.get(k)?.let { return@withContext it }
         if (failed.contains(k)) return@withContext null
         val bmp = runCatching {
@@ -76,6 +88,15 @@ object Thumbnails {
         bmp
     }
 
+    /** Image d'une vidéo ou pochette d'un morceau pour la visionneuse, plus fine qu'une vignette. */
+    suspend fun preview(file: File, kind: FileKind): Bitmap? = withContext(decoders) {
+        when (kind) {
+            FileKind.VIDEO -> decodeVideo(file, 512)
+            FileKind.AUDIO -> decodeAudioArt(file, 512)
+            else -> null
+        }
+    }
+
     private fun decodeImage(file: File): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -84,7 +105,31 @@ object Thumbnails {
             inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight)
             inPreferredConfig = Bitmap.Config.RGB_565
         }
-        return BitmapFactory.decodeFile(file.absolutePath, opts)?.let { square(it) }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)?.let { upright(file, square(it)) }
+    }
+
+    /** Formats où l'appareil photo note l'orientation à côté de l'image. */
+    private val ORIENTED = setOf("jpg", "jpeg", "heic", "heif", "webp")
+
+    /** `BitmapFactory` ignore cette note : une photo prise debout s'affichait couchée. */
+    fun upright(file: File, bmp: Bitmap): Bitmap {
+        if (file.extension.lowercase() !in ORIENTED) return bmp
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath)
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.setRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.setRotate(-90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(-90f)
+            else -> return bmp
+        }
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
     }
 
     private fun sampleSize(w: Int, h: Int): Int {
@@ -97,13 +142,16 @@ object Thumbnails {
         return sample
     }
 
-    private fun decodeVideo(file: File): Bitmap? {
+    private fun decodeVideo(file: File, side: Int = TARGET): Bitmap? {
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(file.absolutePath)
-            val frame = mmr.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            // Réduite dès la lecture quand Android le permet : une image 4K entière pèse 33 Mo.
+            val frame = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1)
+                mmr.getScaledFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 2 * side, 2 * side)
+            else mmr.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC))
                 ?: mmr.frameAtTime
-            frame?.let { square(it) }
+            frame?.let { square(it, side) }
         } catch (_: Exception) {
             null
         } finally {
@@ -111,12 +159,12 @@ object Thumbnails {
         }
     }
 
-    private fun decodeAudioArt(file: File): Bitmap? {
+    private fun decodeAudioArt(file: File, side: Int = TARGET): Bitmap? {
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(file.absolutePath)
             val art = mmr.embeddedPicture ?: return null
-            BitmapFactory.decodeByteArray(art, 0, art.size)?.let { square(it) }
+            BitmapFactory.decodeByteArray(art, 0, art.size)?.let { square(it, side) }
         } catch (_: Exception) {
             null
         } finally {
@@ -166,37 +214,45 @@ object Thumbnails {
         else Drawables.toBitmap(d, TARGET)
 
     /** Recadre au centre en carré pour un rendu homogène dans la liste. */
-    private fun square(src: Bitmap): Bitmap {
+    private fun square(src: Bitmap, max: Int = TARGET): Bitmap {
         val side = minOf(src.width, src.height)
         if (side <= 0) return src
         val x = (src.width - side) / 2
         val y = (src.height - side) / 2
         val cropped = runCatching { Bitmap.createBitmap(src, x, y, side, side) }.getOrDefault(src)
-        return if (cropped.width > TARGET) {
-            Bitmap.createScaledBitmap(cropped, TARGET, TARGET, true)
+        return if (cropped.width > max) {
+            Bitmap.createScaledBitmap(cropped, max, max, true)
         } else cropped
     }
 
     /**
-     * Décodage plein écran pour la visionneuse, borné à [maxSide] pixels de côté :
-     * une photo de 108 mégapixels décodée telle quelle dépasserait la mémoire allouée.
+     * Décodage plein écran pour la visionneuse, borné en surface : une photo de 108 mégapixels
+     * décodée telle quelle dépasserait la mémoire allouée. Borner le côté rendait illisible une
+     * capture d'écran défilante, réduite à 135 pixels de large pour tenir en hauteur.
      * Non mis en cache, contrairement aux vignettes.
      */
-    fun loadFull(file: File, maxSide: Int = 2048): Bitmap? = runCatching {
+    fun loadFull(
+        file: File,
+        // Android 8 n'affiche pas une image plus grande que la texture maximale de la puce graphique.
+        maxSide: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) 8192 else 4096,
+        maxPixels: Long = 8_000_000
+    ): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         // Condition sur la taille obtenue, et non sur la moitié suivante : sinon on
         // acceptait jusqu'au double du côté demandé, soit quatre fois la mémoire.
         var sample = 1
-        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide ||
+            (bounds.outWidth / sample).toLong() * (bounds.outHeight / sample) > maxPixels
+        ) {
             sample *= 2
         }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.RGB_565
         }
-        BitmapFactory.decodeFile(file.absolutePath, opts)
+        BitmapFactory.decodeFile(file.absolutePath, opts)?.let { upright(file, it) }
     }.getOrNull()
 
     fun clear() {

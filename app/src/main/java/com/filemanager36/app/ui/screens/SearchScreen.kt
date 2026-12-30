@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -48,10 +50,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.filemanager36.app.data.FileItem
 import com.filemanager36.app.data.FileSearch
+import com.filemanager36.app.data.StorageRepo
 import com.filemanager36.app.data.StorageVolumeInfo
 import com.filemanager36.app.ui.FmViewModel
 import com.filemanager36.app.ui.components.EmptyState
 import com.filemanager36.app.ui.components.FileRow
+import com.filemanager36.app.ui.components.titleBarHeight
+import com.filemanager36.app.ui.rememberListState
 import java.io.File
 
 /**
@@ -78,12 +83,13 @@ fun SearchScreen(vm: FmViewModel) {
 
     val scope = vm.searchScope
     val origin = vm.searchOrigin
-    val scopeLabel = scope?.let { File(it).name.ifBlank { it } }
+    val scopeLabel = scope?.let { StorageRepo.labelOf(it, vm.volumes) }
 
     Scaffold(
         topBar = {
             Column {
                 TopAppBar(
+                    expandedHeight = titleBarHeight(),
                     navigationIcon = {
                         IconButton(onClick = { vm.closeSearch() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour")
@@ -135,7 +141,7 @@ fun SearchScreen(vm: FmViewModel) {
                         FilterChip(
                             selected = scope == origin,
                             onClick = { vm.changeSearchScope(origin) },
-                            label = { Text("Dans ${File(origin).name.ifBlank { origin }}", maxLines = 1) },
+                            label = { Text("Dans ${StorageRepo.labelOf(origin, vm.volumes)}", maxLines = 1) },
                             leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(18.dp)) }
                         )
                         FilterChip(
@@ -161,6 +167,8 @@ fun SearchScreen(vm: FmViewModel) {
             Modifier
                 .fillMaxSize()
                 .padding(inner)
+                .consumeWindowInsets(inner)
+                .imePadding()
         ) {
             when {
                 FileSearch.terms(query).isEmpty() -> EmptyState(
@@ -181,7 +189,10 @@ fun SearchScreen(vm: FmViewModel) {
 
                 results.isEmpty() -> EmptyState(Icons.Filled.Search, "Recherche en cours…", "")
 
-                else -> LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                else -> LazyColumn(
+                    state = rememberListState(vm.positions, "rech|${vm.searchText}|${vm.searchScope}"),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
                     item {
                         Text(
                             summary(results.size, vm.searchRunning, outcome),

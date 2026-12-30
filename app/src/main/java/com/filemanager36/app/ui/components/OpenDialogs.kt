@@ -8,9 +8,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
@@ -63,6 +64,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.core.content.ContextCompat
 import com.filemanager36.app.data.ArchiveSummary
 import com.filemanager36.app.data.Archives
+import com.filemanager36.app.data.FileOperations
+import com.filemanager36.app.data.StorageRepo
 import com.filemanager36.app.data.StorageVolumeInfo
 import kotlinx.coroutines.launch
 import java.io.File
@@ -122,7 +125,7 @@ fun ApkInstallDialog(
         icon = { Icon(Icons.Filled.Android, null) },
         title = { Text(info?.label ?: item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (loading) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -274,11 +277,16 @@ fun ArchiveActionDialog(
 
     val target = destination ?: item.file.parentFile
     // Même marge que l'extraction elle-même : 512 Mio, ou 2 % du volume.
-    val free = remember(target?.path) {
-        target?.let { (it.usableSpace - maxOf(512L shl 20, it.totalSpace / 50)).coerceAtLeast(0) } ?: 0L
+    var free by remember(target?.path) { mutableStateOf<Long?>(null) }
+    var readOnly by remember(target?.path) { mutableStateOf<String?>(null) }
+    LaunchedEffect(target?.path) {
+        withContext(Dispatchers.IO) {
+            readOnly = FileOperations.readOnlyReason(target)
+            free = target?.let { (it.usableSpace - maxOf(512L shl 20, it.totalSpace / 50)).coerceAtLeast(0) } ?: 0L
+        }
     }
     val known = summary
-    val noRoom = known?.totalBytes?.let { it > free } == true
+    val noRoom = known?.totalBytes?.let { total -> free?.let { total > it } } == true
 
     // Android 13+ : sans cette permission, la notification de progression reste
     // invisible — l'extraction se fait quand même, on ne bloque rien sur un refus.
@@ -313,7 +321,8 @@ fun ArchiveActionDialog(
         icon = { Icon(Icons.Filled.Archive, null) },
         title = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Téléphone couché, le mot de passe sortait de la fenêtre sans pouvoir être atteint.
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val format = known?.format?.label ?: Archives.formatFromName(item.name)?.label ?: ""
                 Text(
                     "Archive $format de ${Formatters.size(item.size)}" +
@@ -339,21 +348,35 @@ fun ArchiveActionDialog(
                             },
                             style = MaterialTheme.typography.bodyMedium
                         )
+                        known.problem?.let {
+                            Text(
+                                "$it. Les fichiers lisibles peuvent être extraits.",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
                     }
                 }
 
                 // Destination, modifiable : une carte SD a souvent plus de place.
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Dans : ${target?.name ?: "?"}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Dans : ${target?.let { StorageRepo.labelOf(it.path, volumes) } ?: "?"}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "${Formatters.size(free)} disponibles",
+                            free?.let { "${Formatters.size(it)} disponibles" } ?: "…",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (noRoom) MaterialTheme.colorScheme.error
                             else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     TextButton(onClick = { picking = true }) { Text("Changer…") }
+                }
+                readOnly?.let {
+                    Text(
+                        "$it. Choisissez un autre emplacement.",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
                 if (noRoom) {
                     Text(
@@ -370,7 +393,7 @@ fun ArchiveActionDialog(
                 // prendrait plus de huit heures : on le dit avant, pas après.
                 val manyFiles = known?.files ?: 0
                 val removable = target?.absolutePath?.startsWith("/storage/emulated/") == false
-                if (removable && manyFiles >= 2_000) {
+                if (removable && readOnly == null && manyFiles >= 2_000) {
                     val hours = manyFiles / 6 / 3600
                     Text(
                         "Carte SD ou clé USB : Android y crée les fichiers très lentement, quelques-uns " +
@@ -414,7 +437,7 @@ fun ArchiveActionDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = known != null && readError == null && !noRoom && !checking &&
+                enabled = known != null && readError == null && !noRoom && readOnly == null && !checking &&
                     (known.needsPassword.not() || password.isNotEmpty()),
                 onClick = {
                     if (known?.needsPassword != true) { launch(null); return@TextButton }
@@ -423,9 +446,12 @@ fun ArchiveActionDialog(
                     checking = true
                     val pw = password.toCharArray()
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) { Archives.checkPassword(item.file, pw.copyOf()) }
+                        val error = withContext(Dispatchers.IO) {
+                            runCatching { Archives.checkPassword(item.file, pw.copyOf()) }
+                                .fold({ ok -> if (ok) null else "Mot de passe incorrect" }, { Archives.describe(it) })
+                        }
                         checking = false
-                        if (ok) launch(pw) else { passwordError = "Mot de passe incorrect"; pw.fill('\u0000') }
+                        if (error == null) launch(pw) else { passwordError = error; pw.fill('\u0000') }
                     }
                 }
             ) {
@@ -475,7 +501,7 @@ fun OpenAsDialog(
         icon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
         title = { Text("Ouvrir en tant que…") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     if (ext.isEmpty())
                         "Le type de ce fichier n'a pas pu être déterminé. Choisissez avec " +

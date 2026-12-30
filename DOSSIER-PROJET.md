@@ -4,10 +4,15 @@
 > développement sur un autre compte Claude, une autre machine ou après plusieurs mois
 > d'interruption, sans avoir accès à l'historique de la conversation d'origine.
 >
-> Dernière mise à jour : **25 novembre 2026** — version livrée **2.6.2 (versionCode 24)**.
+> Dernière mise à jour : **28 décembre 2026** — version **2.7.0 (versionCode 25)**.
 >
 > ⚠️ **Depuis la 2.5.0, chaque livraison exige une entrée dans `data/Changelog.kt`** : une
 > fenêtre présente les nouveautés au premier lancement de chaque version (§ 14).
+>
+> La 2.7.0 n'ajoute presque rien : elle **corrige**. Une relecture complète du code, suivie
+> d'essais sur Android 8 et 15, a trouvé des pertes de fichiers, un arrêt au lancement et des
+> partages plus ouverts qu'annoncé. À lire avant de toucher à la copie, au coffre ou au
+> serveur : les règles ajoutées aux § 8, 9.7 quater, 10, 12 et 13.
 >
 > La 2.6.2 refait **copier / déplacer** (octets, vitesse, fichiers restants, annulation) et
 > la fiche **« Informations »** (immédiate, comptage parallèle, propriétés par type) — § 9.7 quater.
@@ -56,7 +61,7 @@
 | **Langage** | Kotlin 2.0.21 + Jetpack Compose (Material 3) |
 | **minSdk / targetSdk / compileSdk** | 26 (Android 8.0) / 35 / 35 |
 | **Build** | AGP 8.7.2, Gradle 8.14.3, Java 17 (compilé avec un JDK 21) |
-| **Taille** | ~14 700 lignes de Kotlin, 49 fichiers source |
+| **Taille** | ~20 800 lignes de Kotlin, 58 fichiers source |
 | **APK** | debug ~23,6 Mo · release ~16,7 Mo |
 | **État** | Fonctionnel, testé sur appareil réel à chaque version |
 | **Livrable** | Sources zippées + APK debug **et** release signés, à chaque itération |
@@ -184,66 +189,76 @@ Réponses de l'utilisateur aux questions de cadrage : sources **et** APK debug c
 
 ```
 app/src/main/java/com/filemanager36/app/
-├─ MainActivity.kt              145  hôte Compose, snackbar, dialogues globaux
-├─ FmApplication.kt             100  Application : dépôt de partage + rapport de plantage
-├─ ShareService.kt              157  service de premier plan du partage réseau
+├─ MainActivity.kt           243  hôte Compose, messages, dialogues globaux
+├─ FmApplication.kt          118  Application : dépôt de partage + rapport de plantage
+├─ ShareService.kt           155  service de premier plan du partage réseau
+├─ OperationService.kt       148  service de premier plan des opérations longues
 ├─ data/
-│  ├─ Models.kt                 195  FileItem, volumes, favoris, serveurs, coffre…
-│  ├─ Prefs.kt                  166  réglages, favoris, serveurs, crypto, identité
-│  ├─ StorageRepo.kt            177  détection des volumes, listage trié, fil d'Ariane
-│  ├─ FileOperations.kt         406  copier/déplacer/supprimer/renommer/ZIP/infos
-│  ├─ FileSearch.kt             140  recherche par nom, partagée app + page web
-│  ├─ Changelog.kt              200  ⚠️ nouveautés par version — une entrée à CHAQUE livraison
+│  ├─ Models.kt                 240  FileItem, volumes, favoris, serveurs, coffre…
+│  ├─ Prefs.kt                  230  réglages, favoris, serveurs, crypto, identité
+│  ├─ StorageRepo.kt            185  détection des volumes, listage trié, fil d'Ariane
+│  ├─ FileOperations.kt         413  supprimer/renommer/ZIP/noms, copie du partage web
+│  ├─ TreeCopier.kt             428  ⭐ copier et déplacer (§ 9.7 quater)
+│  ├─ TreeDeleter.kt            206  suppression parallèle, liens jamais suivis
+│  ├─ TreeScanner.kt            178  inventaire parallèle d'une arborescence
+│  ├─ Archives.kt              1449  ⭐ extraction de tous les formats (§ 9.7 bis)
+│  ├─ SevenZPlan.kt             191  blocs 7z décompressés en parallèle
+│  ├─ FileDetailsReader.kt      222  fiche « Informations », par type
+│  ├─ FileSearch.kt             127  recherche par nom, partagée app + page web
+│  ├─ Changelog.kt              405  ⚠️ nouveautés par version — une entrée à CHAQUE livraison
 │  ├─ VaultCrypto.kt            166  PBKDF2, AES-GCM, AES-CBC, HMAC, clé biométrique
-│  ├─ VaultRepository.kt        287  index chiffré, import/export du coffre
-│  ├─ SmbRepository.kt          343  SMB/CIFS + énumération des partages
-│  ├─ CloudRepository.kt        262  SAF / DocumentsContract
-│  ├─ MediaRepository.kt        267  catégories transversales (MediaStore + parcours)
+│  ├─ VaultRepository.kt        582  index chiffré, import/export du coffre
+│  ├─ CacheMarkers.kt            45  ⚠️ Android 8 : le coffre n'est jamais pris pour le cache (§ 10)
+│  ├─ SmbRepository.kt          427  SMB/CIFS + énumération des partages
+│  ├─ CloudRepository.kt        322  SAF / DocumentsContract
+│  ├─ MediaRepository.kt        271  catégories transversales (MediaStore + parcours)
 │  ├─ ServerGuides.kt           152  aide de connexion par système d'exploitation
-│  ├─ ShareModels.kt            133  réglages, pairs, transferts, propositions
-│  ├─ ShareRepository.kt        737  ⭐ orchestration du partage réseau
-│  ├─ HttpShareServer.kt       1166  ⭐ serveur HTTP embarqué, écrit à la main
-│  └─ MultipartReader.kt        237  lecture multipart en flux (dépôt depuis le PC)
+│  ├─ ShareModels.kt            144  réglages, pairs, transferts, propositions
+│  ├─ ShareRepository.kt        835  ⭐ orchestration du partage réseau
+│  ├─ HttpShareServer.kt       1864  ⭐ serveur HTTP embarqué, écrit à la main
+│  ├─ MultipartReader.kt        237  lecture multipart en flux (dépôt depuis le PC)
 ├─ ui/
-│  ├─ FmViewModel.kt           1852  ⭐ TOUT l'état de l'application
+│  ├─ FmViewModel.kt           2643  ⭐ TOUT l'état de l'application
+│  ├─ Operation.kt               41  opération en cours, portée par le processus (§ 8)
+│  ├─ ScrollPositions.kt         43  place retrouvée dans chaque liste
 │  ├─ theme/Theme.kt             56  Material 3 clair/sombre + couleurs dynamiques
-│  ├─ components/
-│  │  ├─ Common.kt              323  lignes de fichier, vignettes, barre de progression
-│  │  ├─ Dialogs.kt             730  saisie, confirmation, détails, sélecteur de dossier,
-│  │  │                              formulaire serveur, écran d'accès au stockage
-│  │  ├─ OpenDialogs.kt              fiche APK, fenêtre d'extraction, « Ouvrir en tant que… »
-│  │  └─ SelectionActions.kt    159  actions du menu « ⋮ » sur une sélection
-│  └─ screens/
-│     ├─ HomeScreen.kt          660  accueil : volumes, coffre, favoris, catégories…
-│     ├─ BrowserScreen.kt       467  navigateur de fichiers
-│     ├─ CategoryScreen.kt      452  Images / Vidéos / Musique / Documents
-│     ├─ FavoritesScreen.kt     237
-│     ├─ VaultScreen.kt         420
-│     ├─ NetworkScreen.kt       450  assistant SMB en deux étapes + navigation
-│     ├─ CloudScreen.kt         301
-│     ├─ SearchScreen.kt         250  recherche dans les sous-dossiers ou tout le téléphone
-│     ├─ ShareScreen.kt         787  partage réseau : QR, code, pairs, transferts
-│     └─ ViewerScreen.kt        803  visionneuse à balayage (image, PDF, texte, remise)
+├─ ui/components/
+│  ├─ Common.kt                 440  lignes de fichier, vignettes, progression, tri, étoile
+│  ├─ Dialogs.kt                816  saisie, confirmation, détails, choix de dossier, serveur
+│  ├─ OpenDialogs.kt            564  fiche APK, fenêtre d'extraction, « Ouvrir en tant que… »
+│  ├─ SelectionActions.kt       174  actions du menu « ⋮ » sur une sélection
+│  ├─ NouveautesDialog.kt       173  fenêtre des nouveautés
+├─ ui/screens/
+│  ├─ HomeScreen.kt             763  accueil : volumes, coffre, favoris, catégories…
+│  ├─ BrowserScreen.kt          526  navigateur de fichiers
+│  ├─ CategoryScreen.kt         468  Images / Vidéos / Musique / Documents
+│  ├─ FavoritesScreen.kt        226
+│  ├─ VaultScreen.kt            526
+│  ├─ NetworkScreen.kt          464  assistant SMB en deux étapes + navigation
+│  ├─ CloudScreen.kt            308
+│  ├─ SearchScreen.kt           256  recherche dans les sous-dossiers ou tout le téléphone
+│  ├─ ShareScreen.kt            891  partage réseau : QR, code, pairs, transferts
+│  ├─ ViewerScreen.kt           839  visionneuse à balayage (image, PDF, texte, remise)
 ├─ util/
-│  ├─ FileKind.kt               112  types de fichiers, icônes, couleurs, isText/isArchive
+│  ├─ FileKind.kt               122  types de fichiers, icônes, couleurs, isText/isArchive
 │  ├─ ShareUtil.kt              295  types MIME, ouverture, partage, retouche
 │  ├─ ApkUtil.kt                159  lecture et installation d'un .apk
-│  ├─ Thumbnails.kt             206  miniatures maison + cache LRU 12 Mo
-│  ├─ NetworkUtil.kt            111  adresse locale, diffusion, nom d'appareil
+│  ├─ Thumbnails.kt             262  miniatures maison + cache LRU 12 Mo, orientation des photos
+│  ├─ NetworkUtil.kt            118  adresse locale, diffusion, nom d'appareil
 │  ├─ QrCode.kt                  46  QR code de l'adresse de partage (zxing core)
-│  ├─ SafeName.kt                43  🔒 assainissement des noms venus du réseau
+│  ├─ SafeName.kt                89  🔒 assainissement des noms venus du réseau
 │  ├─ SecretStore.kt             96  🔒 chiffrement Keystore des mots de passe SMB
+│  ├─ TextDecoding.kt            67  encodage d'un fichier texte
 │  ├─ Drawables.kt               28  conversion d'icône système en bitmap
-│  ├─ Formatters.kt              28  tailles et dates
-│  ├─ Permissions.kt             43  accès au stockage
-│  └─ BiometricHelper.kt         49  BiometricPrompt
-└─ assets/share/index.html      707  page web servie au navigateur du PC
-                                     (volumes, espace disque, transferts)
+│  ├─ Formatters.kt              51  tailles, dates et durées
+│  ├─ Permissions.kt             41  accès au stockage
+│  ├─ BiometricHelper.kt         49  BiometricPrompt
+└─ assets/share/index.html  1595  page web servie au navigateur du PC
 
-app/src/test/java/…/MultipartReaderTest.kt  144  tests JVM du lecteur multipart
-app/src/test/java/…/SafeNameTest.kt          92  tests JVM de l'assainissement des noms
-app/src/test/java/…/FileSearchTest.kt       130  tests JVM du moteur de recherche
-app/src/test/java/…/ChangelogTest.kt        150  échoue si la version construite n'a pas ses nouveautés
+app/src/test/…          essais sur PC (./gradlew testDebugUnitTest) : archives, copie, suppression,
+                        multipart, noms, recherche, nouveautés, navigation, tri, pertes de fichiers
+app/src/androidTest/…   essais sur appareil : démarrage, coffre, partage, navigation, images,
+                        noms, opérations, confort (jamais sur un téléphone qui sert : voir § 14)
 ```
 
 ### Principes structurants
@@ -254,11 +269,11 @@ app/src/test/java/…/ChangelogTest.kt        150  échoue si la version constru
 - **Un seul ViewModel** (`FmViewModel`, `AndroidViewModel`). Tout l'état y est en
   `mutableStateOf`. C'est volontaire : l'application est très transversale (une action de
   sélection dans le navigateur peut viser le coffre, le réseau ou le cloud).
-  - ⚠️ Le fichier fait 1852 lignes et contient **deux blocs `init`**. Le second, qui
-    branche le partage réseau, est le **tout dernier bloc de la classe** : Kotlin exécute
-    initialiseurs et blocs `init` dans l'ordre du source, et `wireShare()` affecte des
-    propriétés déclarées très bas. Le placer en fin de classe rend cette contrainte vraie
-    par construction — **ne rien ajouter après lui.**
+  - ⚠️ Le fichier fait 2554 lignes et n'a **qu'un bloc `init`, le tout dernier de la classe**.
+    Kotlin exécute initialiseurs et blocs `init` dans l'ordre du source : une coroutine
+    lancée plus haut peut finir avant que les propriétés déclarées plus bas existent, et
+    l'application se ferme au lancement, une fois sur soixante. **Ne rien ajouter après
+    lui, ne pas en créer d'autre.** `DemarrageTest` construit le ViewModel mille fois.
 - **Le partage réseau vit dans l'`Application`, pas dans le ViewModel** : le serveur doit
   survivre à la fermeture de l'écran, et `ShareService` doit désigner la même instance.
   Le ViewModel ne fait qu'en refléter l'état, via cinq rappels qu'il **détache dans
@@ -267,9 +282,10 @@ app/src/test/java/…/ChangelogTest.kt        150  échoue si la version constru
   `SharedPreferences`, sérialisées en JSON par `kotlinx.serialization`.
 - **Aucune bibliothèque d'images** (pas de Coil) : les miniatures sont produites à la
   main et mises en cache dans un `LruCache` de 12 Mo.
-- Les opérations longues passent toutes par `FmViewModel.runOperation()`, qui gère le
-  verrou `operationRunning`, la barre de progression limitée à ~20 images/s, le
-  `try/catch/finally`, puis `clearSelection()` et `refreshCurrentView()`.
+- Une opération passe par `FmViewModel.runByteOperation()` (progression en octets,
+  service de premier plan, annulation) ou, si elle est courte, par `runOperation()`. Son
+  état vit dans l'objet `ui/Operation`, **porté par le processus et non par l'écran** : elle
+  se retrouve quand l'application est rouverte.
 
 ---
 
@@ -423,7 +439,7 @@ data class CategoryFolder(...)               // dossier regroupant les fichiers 
 
 ---
 
-## 8. Le ViewModel (`ui/FmViewModel.kt`, 1852 lignes)
+## 8. Le ViewModel (`ui/FmViewModel.kt`)
 
 Point d'entrée unique de toute l'application. Organisé en sections commentées :
 
@@ -463,8 +479,8 @@ fun openFile(context, item, siblings = emptyList()) {
 ```kotlin
 private fun runOperation(title: String, block: suspend ((String, Int, Int) -> Unit) -> Unit) {
     if (operationRunning) { message = "Une opération est déjà en cours"; return }
-    operationRunning = true
-    viewModelScope.launch {
+    operationRunning = true                          // Operation.running : vaut pour tout le processus
+    Operation.job = Operation.scope.launch {         // et non viewModelScope, qui meurt avec l'écran
         progress = OpProgress(title, indeterminate = true)
         try { withContext(Dispatchers.IO) { block { name, done, total -> /* limité à 50 ms */ } } }
         catch (e: CancellationException) { throw e }
@@ -495,7 +511,12 @@ Protections en place, **à ne jamais retirer** :
 - `isSymlink()` et `MAX_DEPTH = 32` sur delete / copy / zip / count / details ;
 - `uniqueTarget()` anti-écrasement (`photo.jpg` → `photo (1).jpg`) ;
 - protection Zip-Slip à l'extraction (comparaison de chemin canonique **plus** séparateur) ;
-- refus de déplacer un dossier dans lui-même.
+- refus de déplacer un dossier dans lui-même ;
+- tout ce qui s'écrit porte un nom en `.incomplet` (`PARTIAL`) et ne prend le sien qu'à la fin
+  (`writeWhole`, `settle`). Remplacer un fichier passe par `ATOMIC_MOVE` : à aucun instant il
+  n'existe plus ;
+- un dossier dont le nom contient `: * ? " < > |` est refusé là où Android n'y laisserait entrer
+  aucun fichier (`acceptsForbidden`, § 10).
 
 ### 9.3 Coffre-fort
 - Code ou mot de passe, plus déverrouillage biométrique facultatif.
@@ -504,7 +525,8 @@ Protections en place, **à ne jamais retirer** :
 - Option biométrie : DEK également scellée par une clé AndroidKeystore
   `setUserAuthenticationRequired(true)` + `BiometricPrompt.CryptoObject`.
 - Index du coffre chiffré en **AES-GCM**. Le code n'est **jamais** stocké.
-- Les dossiers sont compressés puis chiffrés.
+- Un dossier est mis en ZIP **directement dans le flux chiffré** : l'archive en clair n'est
+  jamais écrite sur le disque.
 - Depuis la 2.1.0, le contenu est aussi **authentifié** : chaque fichier chiffré porte un
   `HMAC-SHA256` couvrant l'IV et le texte chiffré, vérifié à la restauration. AES-CBC
   chiffre mais ne signe pas : une altération produisait auparavant un fichier corrompu
@@ -517,7 +539,26 @@ Protections en place, **à ne jamais retirer** :
 > traitement du format 1** — ce serait rendre inaccessibles des coffres déjà remplis.
 
 > Les fichiers du coffre vivent dans l'espace privé de l'application : **désinstaller
-> l'application les détruit**.
+> l'application les détruit**. À partir d'Android 10, le système propose donc de garder les
+> données (`hasFragileUserData`), et l'écran de création du coffre prévient.
+
+**Règles ajoutées en 2.7.0, à ne jamais retirer :**
+- l'index est écrit sous un nom provisoire, forcé sur le support, puis renommé ; la version
+  précédente est gardée. **Un index illisible n'est jamais réécrit** : l'écran le dit ;
+- `setup()` refuse de remplacer une clé existante. Les fichiers chiffrés qu'aucun index ne
+  cite ne sont **jamais effacés d'office** : ils reviennent sous le nom « Fichier retrouvé » ;
+- l'original n'est effacé qu'après relecture de sa taille et de sa date, et l'écran signale
+  ceux qui restent ;
+- verrouillage 60 s après avoir quitté l'application (`VAULT_LOCK_DELAY`), `FLAG_SECURE`
+  sur l'écran, aucun nom de fichier du coffre dans les notifications. Une opération en cours
+  ne retarde que l'oubli de la clé : l'écran, lui, se ferme à l'heure ;
+- un contenu chiffré s'appelle `.part` tant que la liste ne le cite pas, `.bin` ensuite. Un
+  `.part` trouvé au lancement a encore son original : il s'efface. Un `.bin` hors liste, jamais ;
+- à la création, la liste vide est écrite **avant** la clé : dans l'autre ordre, une application
+  tuée entre les deux laissait un coffre où rien ne pouvait entrer ;
+- restaurer efface chaque copie chiffrée dès que la place manque, et non à la fin du lot ;
+- la copie en clair ouverte par une autre application reste trois heures (`VAULT_COPY_DELAY`) :
+  effacée avec le verrouillage, la lecture d'une vidéo s'arrêtait au bout d'une minute.
 
 ### 9.4 Favoris
 Raccourcis purs, ni copiés ni déplacés. Un seul espace, atteint par la tuile de
@@ -559,7 +600,8 @@ les fichiers jamais indexés, ce que MediaStore seul ne fait pas.
 
 Deux modes d'affichage mémorisés : *tous les fichiers* (en vrac) ou *par dossier* (avec
 nombre d'éléments, poids total, chemin et vignette du plus récent).
-Le balayage est annulable et ne repart pas de lui-même après chaque opération.
+Le balayage est annulable. Il ne repart pas après chaque opération, mais se refait à
+l'ouverture d'une catégorie quand il a plus de deux minutes (`SCAN_MAX_AGE`).
 
 **Tuile Téléchargements (2.5.0).** Sous les quatre catégories, sur toute la largeur :
 ce n'est pas un regroupement par type mais le vrai dossier `Download`, celui où arrive
@@ -573,7 +615,7 @@ catégorie. Barre supérieure escamotable d'un appui.
 
 | Type | Page |
 |---|---|
-| Image | `ImagePage` — zoom par pincement, double-appui, déplacement borné |
+| Image | `ImagePage` — zoom par pincement, double-appui, déplacement borné, orientation de l'appareil photo respectée |
 | PDF | `PdfPage` — première page + nombre total, puis ouverture externe |
 | Texte | `TextPage` — `LazyColumn` ligne par ligne, chasse fixe |
 | Vidéo / audio | `MediaHandoffPage` — vignette + rangée des applications capables de lire |
@@ -602,23 +644,34 @@ Sans dépendance Android, entièrement testé en JVM (`ArchivesTest`, 17 cas).
   RAR5). Toutes en Java pur : aucune bibliothèque native.
 - **Détection** par octets magiques d'abord (`detect`), l'extension ensuite : un 7z
   renommé en `.zip` s'ouvre. Un gz/bz2/xz est sondé pour savoir s'il contient un TAR.
-- **Volumes** : `.7z.NNN` via `MultiReadOnlySeekableByteChannel` ; `.partN.rar` par junrar.
+- **Volumes** : `.7z.NNN` via `MultiReadOnlySeekableByteChannel` ; `.partN.rar` par junrar,
+  tous les volumes parcourus et la partie manquante nommée.
 - **`summarize`** lit l'inventaire sans rien décompresser (nombre de fichiers, taille
   extraite, mot de passe requis). La fenêtre `ArchiveActionDialog` s'en sert pour refuser
   d'emblée une extraction qui manquerait de place, et propose « Changer… » la destination.
-- **Sécurité** : un `..` dans un chemin refuse l'archive entière, chemin canonique
-  revérifié, chaque segment passé par `SafeName`, profondeur ≤ 64, 500 000 entrées au plus ;
+- **Sécurité** : chaque segment passé par `SafeName`, qui retire les caractères invisibles
+  **avant** de chercher un `..` ; un `..` refuse l'archive entière. La sortie est toujours un
+  dossier neuf où aucun lien n'est créé : rien ne peut en faire sortir. Profondeur ≤ 64,
+  500 000 entrées au plus ;
   liens et fichiers spéciaux jamais créés (comptés « ignorés ») ; budget d'espace = libre −
   max(512 Mio, 2 % du volume), vérifié avant (si la taille est annoncée) **et** pendant
   l'écriture.
+- **Nom provisoire** : la sortie s'appelle `<nom>.incomplet` jusqu'à la dernière écriture. Avant,
+  une extraction tuée laissait un dossier au nom normal, que le lancement suivant effaçait avec ce
+  que l'utilisateur avait pu y ranger.
+- **Refus du support** (`ArchiveWriteRefused`) : nom interdit, fichier de plus de 4 Go sur une carte
+  FAT32, carte retirée. Ce n'est pas une archive endommagée, et le message ne le dit plus.
 - **Nettoyage** : annulation, manque de place, erreur de sécurité, mauvais mot de passe ou
   rien d'extrait → la sortie neuve est retirée entièrement. Archive endommagée → les
-  fichiers complets restent, seul le fichier en cours est retiré. Processus tué en route →
-  `Prefs.extractionEnCours` désigne la sortie, retirée par `recoverInterruptedExtraction()`
-  au lancement suivant.
+  fichiers complets restent, seul le fichier en cours est retiré, et le bilan nomme les
+  échecs. Processus tué en route → `Prefs.extractionEnCours` désigne la sortie, retirée par
+  `recoverInterruptedExtraction()` au lancement suivant — sauf si elle était terminée.
+- **Noms** : deux noms qui ne diffèrent que par la casse sont séparés (« photo (1).txt »),
+  et les caractères refusés par le stockage partagé (`: * ? " < > |`) deviennent « _ ».
 - **Exécution** : `runByteOperation` dans le ViewModel, avec `OperationService` (service de
-  premier plan `dataSync`, verrou de veille partiel plafonné à 6 h, notification avec
-  « Annuler »). Progression en octets, notification mise à jour au plus une fois par seconde.
+  premier plan `specialUse`, verrou de veille partiel, notification avec « Annuler »).
+  Le type `dataSync` d'avant la 2.7.0 est coupé par Android 15 au bout de 6 heures par
+  jour. Progression en octets, notification mise à jour au plus une fois par seconde.
 - **Pièges consignés** :
   - `SevenZFile.Builder.setMaxMemoryLimitKb` est interprété 1000 fois trop petit : utiliser
     `setMaxMemoryLimitKiB` (limite = ¾ de `maxMemory`).
@@ -627,8 +680,9 @@ Sans dépendance Android, entièrement testé en JVM (`ArchivesTest`, 17 cas).
   - junrar, en-têtes chiffrés sans mot de passe → `WrongPasswordException` : à traduire en
     « mot de passe requis ».
   - `InputStream.nullInputStream()` exige l'API 33 (minSdk 26).
-  - ZIP : noms décodés en UTF-8 ; si un U+FFFD apparaît, repli IBM850 → IBM437 →
-    windows-1252 (ZIP de l'Explorateur Windows).
+  - ZIP : **imposer UTF-8 à zip4j** ; sans page de code, il lit en CP437, où tout octet a un
+    caractère, et aucune erreur n'est jamais visible. Si un U+FFFD apparaît, repli IBM850 →
+    IBM437 → windows-1252 (ZIP de l'Explorateur Windows).
 - **Visionneuse texte** : `util/TextDecoding` — BOM, UTF-8 strict, repli windows-1252,
   caractère tronqué en fin de tampon toléré.
 - ⚠️ **Ne jamais réinstaller l'APK pendant une extraction** : `adb install -r` tue le
@@ -689,11 +743,17 @@ sur l'appareil (`app_process`), puis avec le code de l'APK lui-même :
 2. Inventaire parallèle (`TreeScanner`), total d'octets, **place libre vérifiée** (marge 16 Mio).
 3. Copie à 4 fils, fichiers triés par chemin, dossiers créés au fil de l'eau (cache
    `knownDirs`), date de modification conservée, liens recréés comme liens.
-4. Déplacement : originaux effacés par `TreeDeleter` **seulement** pour un élément copié
-   sans aucune erreur (dossier illisible → élément en échec, original conservé).
+4. Déplacement : `TreeDeleter` ne reçoit que la **liste des fichiers copiés**, chacun relu
+   (taille et date) juste avant : un fichier arrivé dans le dossier pendant la copie, ou
+   modifié depuis, reste à sa place. Copie forcée sur le support (`fsync`) avant d'effacer.
+5. Au-delà de 1 Mio, écriture sous un nom en `.incomplet`, renommé à la fin. Un nom refusé
+   par le support ou un disque plein n'arrête que le fichier concerné.
 - Annulation **verrouillée** (`stopped`) : une fois vue, elle reste vraie — sans cela, le
   retrait des copies faisait relire « pas annulé » (bug trouvé par les tests).
-- Déplacement annulé : copies retirées (cibles créées par nous seulement), originaux intacts.
+- Un déplacement sur le même stockage s'annule entre deux éléments (`Phase.RENAME`).
+- Déplacement annulé : on retire les fichiers écrits, un par un, puis les dossiers créés s'ils sont
+  vides. Jamais un dossier entier : une photo prise pendant la copie partait avec. Ce qui reste est
+  nommé (`leftBehind`). Originaux intacts.
   Copie annulée : fichiers terminés gardés, fichier en cours retiré (jamais de tronqué).
 - `FileOperations.copyOrMove` reste, sans progression, pour le partage web (`HttpShareServer`).
 
@@ -756,15 +816,17 @@ Un écran « Accès aux fichiers » dresse le bilan volume par volume.
 | Zone | Accès |
 |---|---|
 | Stockage interne partagé | lecture + écriture |
-| Carte SD, clé USB / OTG | lecture + écriture |
+| Carte SD, clé USB / OTG | lecture + écriture ; **lecture seule sur Android 8 à 10** |
 | Racine `/` | lecture seule |
 | `Android/data`, `Android/obb` | **bloqués par Android 11+**, pour toutes les applications |
 | `/data/data` | **impossible sans root** |
 | `/system`, `/vendor` | lecture seule |
 | Profil professionnel | invisible, cloisonné par Android |
 
-Les trois lignes en gras ne sont pas des limites de l'application : aucune application
-non rootée ne peut les franchir depuis Android 11.
+Les zones fermées ne sont pas des limites de l'application : aucune application non rootée
+ne peut les franchir. Le navigateur affiche « Dossier inaccessible » : `File.list()` rend
+`null` pour un dossier illisible, et **une liste vide** pour `Android/data`, d'où le test à
+part (`StorageRepo.isBlocked`).
 
 ### 9.11 Partage réseau (v2.0) — le téléphone devient un serveur
 
@@ -792,11 +854,19 @@ segment (`SafeName.relative`, couvert par des tests JVM).
 Les **doublons sont réglés avant l'envoi**, par `/api/precheck` : le navigateur annonce
 le chemin et la taille, le téléphone répond `absent`, `same`, `different` ou `directory`.
 Même nom et même taille : le fichier est ignoré, rien ne repart sur le réseau et rien
-n'est écrasé. Tailles différentes : une boîte propose *garder celui du téléphone*,
+n'est écrasé — sauf si la version du PC est plus récente (`newer()`, 2.7.0) : corriger un
+chiffre dans un texte ne change pas sa taille, et la page le disait « identique ».
+Tailles différentes, ou version plus récente : une boîte propose *garder celui du téléphone*,
 *garder les deux* ou *remplacer*, avec « appliquer à tous les fichiers suivants » pour ne
 pas répondre deux cents fois. Un remplacement écrit d'abord un fichier temporaire et ne
 renomme qu'une fois complet : une coupure en cours de route ne détruit pas la version du
 téléphone.
+
+**Coupure pendant un envoi (2.7.0).** Une box qui fait passer l'appareil de 2,4 à 5 GHz
+suffit : mesuré sur une vraie tablette, plus un paquet ne passe et le PC abandonne au bout
+de 20 s, sans que le téléphone en sache rien. La page retente seule, trois fois (3, 6 puis
+9 s). Chaque envoi porte un numéro (`id`) : à la seconde tentative, `takeOver()` ferme la
+première, qui sinon gardait le nom trois minutes et faisait arriver « film (1).mp4 ».
 
 **Recherche et déplacement depuis le PC (2.5.0).** Un champ de recherche en tête de page
 cherche dans le dossier affiché et tous ses sous-dossiers — ou partout depuis la vue
@@ -821,16 +891,16 @@ L'espace disque n'est **pas** affiché sur l'écran de code : il est calculé pa
 capacité du téléphone.
 
 Depuis la 2.2.0, la page sait aussi **renommer et supprimer**, tant que le réglage
-`ShareConfig.allowManage` — *Autoriser le renommage et la suppression* — est ouvert sur
+`ShareConfig.allowManage` — *Autoriser à renommer, remplacer et supprimer* — est ouvert sur
 le téléphone ; il l'est par défaut depuis la 2.3.1. Les deux actions ont une place fixe :
 **sur la ligne** quand un seul élément est coché, **dans la barre du haut** dès qu'il y en
 a plusieurs, avec le nombre d'éléments visés. Au-delà d'un élément coché, les boutons de
 ligne s'effacent — deux cibles concurrentes, l'une agissant sur la ligne et l'autre sur la
 sélection, prêtaient à confusion. Renommer plusieurs éléments enchaîne les invites, une
 par élément ; « Annuler » arrête la série sans défaire ce qui est déjà renommé. Le pouvoir accordé n'est pas du même ordre que le
-dépôt — un dépôt ajoute un fichier et n'en écrase jamais aucun (`uniqueTarget`), une
-suppression est définitive et sans corbeille — d'où un réglage distinct et non un
-élargissement de `allowUpload`. Détail des barrières en **§ 12.8**.
+dépôt — sans ce réglage, un dépôt ajoute un fichier et n'en écrase jamais aucun
+(`uniqueTarget`) ; remplacer et supprimer sont définitifs, sans corbeille — d'où un réglage
+distinct et non un élargissement de `allowUpload`. Détail des barrières en **§ 12.8**.
 
 **b) Entre deux téléphones équipés de l'application.** Découverte par diffusion UDP sur
 le port 8037, puis proposition explicite : l'expéditeur annonce la liste des fichiers,
@@ -857,8 +927,10 @@ Détails d'implémentation qui comptent :
   milieu d'un transfert, et tient un `WifiLock` : sans lui, le Wi-Fi passe en veille
   quelques minutes après l'extinction de l'écran et le téléphone devient injoignable
   alors que le partage s'affiche toujours actif.
-- Le serveur se **relie tout seul** quand l'adresse change (bail DHCP, reconnexion
-  Wi-Fi), et se suspend proprement quand le réseau disparaît, avec reprise au retour.
+- Le serveur se **relie tout seul** quand l'adresse change dans le même réseau. Quand le
+  réseau disparaît il se met **en pause**, ce que l'accueil et la notification disent ; il
+  reprend si le **même** réseau revient dans les dix minutes (`RESUME_LIMIT_MS`), et
+  s'éteint sinon. Avant la 2.7.0 il rouvrait sur n'importe quel réseau, des jours plus tard.
 - Balayer l'application hors des tâches récentes **coupe le partage** : un serveur ouvert
   sur le réseau à l'insu de l'utilisateur n'est pas acceptable.
 
@@ -868,6 +940,36 @@ Détails d'implémentation qui comptent :
 ---
 
 ## 10. Pièges Android rencontrés — à ne pas réintroduire
+
+**Leçons de la 2.7.0**
+- **`BitmapFactory` ignore l'orientation notée par l'appareil photo**, pour le JPEG comme pour
+  le HEIC. `Thumbnails.upright()` la lit et redresse. L'`ExifInterface` d'Android 8.0 ne lit
+  rien sous 5 000 octets.
+- Le stockage partagé d'Android 11+ refuse `: * ? " < > |` dans un nom de **fichier**, mais les
+  accepte dans un nom de **dossier**. Android 8 les accepte partout.
+- **Android 8.0 et 8.1 peuvent vider `files/`, donc le coffre, en croyant vider le cache.** Ils
+  reconnaissent `cache` et `code_cache` à un numéro noté, que « Effacer les données » laisse
+  périmé ; un nouveau dossier peut le recevoir. Le coffre part alors à la mise à jour suivante, au
+  manque de place ou par « Vider le cache ». `CacheMarkers.dropStale()` oublie ce numéro à chaque
+  démarrage : à garder tant que `minSdk` est sous 28, et à reprendre dans toute application qui
+  garde des données. Un redémarrage du téléphone répare aussi le numéro.
+- `stopService()` avant que `startForeground()` ait été appelé ferme l'application : une
+  opération très courte attend que son service soit prêt (`ready`, `stopWhenReady`).
+- Un service `dataSync` ou `mediaProcessing` est coupé au bout de 6 heures par jour à partir
+  d'Android 15. D'où `specialUse` et `connectedDevice`.
+- Le nom d'une interface ne dit pas à qui elle appartient (`eth0` peut être le réseau
+  mobile) : demander à `ConnectivityManager` le transport du réseau qui la porte.
+- `WIFI_MODE_FULL_LOW_LATENCY` n'agit qu'écran allumé. `FULL_HIGH_PERF` agit aussi écran
+  éteint, jusqu'à Android 13.
+- Avant Android 9 (10 sur certains Samsung), `androidx.biometric` ouvre une fenêtre
+  **AppCompat** : sans `alertDialogTheme` compatible, l'application se ferme.
+- Une transition infinie redessine l'écran à chaque image même si son résultat ne sert pas :
+  la créer dans un composable qui n'existe que si elle est visible, et la lire dans
+  `graphicsLayer` ou `drawBehind`.
+- Material 3 efface le texte d'un `ExtendedFloatingActionButton` pour les lecteurs d'écran :
+  seule compte la description de son icône.
+- `SavedStateHandle` reçoit aussi les *extras* de l'intention qui a lancé l'application :
+  relire ses valeurs avec leur type (`saved.get<Any>(clé) as? String`).
 
 Ce catalogue est le fruit de neuf itérations sur appareil réel. Chaque ligne a coûté un
 bogue.
@@ -977,6 +1079,14 @@ bogue.
   `Transfer-Encoding: chunked`. En cas d'échec en cours de route, **ne pas clore le flux
   proprement** : une archive tronquée mais bien terminée est indiscernable d'une archive
   complète.
+- **Une socket Java n'a de délai qu'en lecture.** Une écriture vers un client qui ne lit plus
+  attend pour toujours : huit téléchargements abandonnés fermaient la page à cet appareil. La
+  boucle d'accueil ferme donc les sockets dont l'écriture est bloquée depuis 180 s (`dropStalled`).
+- `Files.move(REPLACE_EXISTING)` efface la cible puis renomme : tué entre les deux, il ne reste
+  ni l'ancien fichier ni le nouveau sous son nom. `ATOMIC_MOVE` le fait en une fois.
+- **Android 11 et suivants acceptent un dossier nommé « Réunion 14:30 », mais refusent d'y créer
+  le moindre fichier** (« Operation not permitted »). À essayer depuis l'application : le shell
+  d'`adb` a des droits qu'elle n'a pas, et n'y voit aucun refus.
 - `Content-Length` se lit en `Long` : un corps de 2 Gio ou plus déborde un `Int`, donne
   `null`, et la requête passe pour vide au lieu d'être refusée.
 - Le microprogramme Wi-Fi filtre les trames de diffusion écran éteint : sans
@@ -1029,6 +1139,7 @@ bogue.
 | **2.4.0** | **Dépôt depuis le PC repris de bout en bout** : file d'attente à deux envois de front (les suivants restaient à « 0 % »), envoi d'un dossier entier avec son arborescence, doublons réglés avant l'envoi (ignoré si identique, choix si différent), bouton « Relancer », processeur tenu éveillé pendant chaque requête et délai d'attente séparé pour les corps — écran éteint, les transferts tombaient en « Connexion perdue » |
 | **2.5.0** | **Recherche** dans l'arborescence, dans l'application (écran dédié, portée dossier ou téléphone, retour aux résultats) et dans la page web, avec un moteur commun testé ; **déplacement** depuis la page web ; tuile **Téléchargements** à l'accueil ; fenêtre des **nouveautés** au premier lancement de chaque version |
 | **2.5.1** | Durée des morceaux et vidéos dans la fenêtre de doublon de la page web ; correction de la sélection de la page web cassée en 2.5.0 |
+| **2.7.0** | **Fiabilité** : relecture complète et essais sur Android 8 et 15. Déplacement, coffre, archives, réseau et partage ne perdent ni n'écrasent plus rien ; arrêt au lancement ; opérations portées par le processus ; place retrouvée dans les listes ; photos droites ; accessibilité (§ 13) |
 | **2.6.2** | **Copier / déplacer** avec octets, vitesse, fichiers restants, temps restant, annulation ; **« Informations »** immédiate, comptage parallèle, propriétés par type, sélection multiple (§ 9.7 quater) |
 | **2.6.1** | **Extraction et suppression parallèles** (§ 9.7 ter) ; « Extraire vers… » ; avertissement carte SD ; correction du plantage au lancement de la 2.6.0 |
 | **2.6.0** | **Extraction 7z, RAR, TAR, GZ, BZ2, XZ** en plus du ZIP, volumes multiples et mots de passe compris ; fenêtre d'inventaire avec contrôle de place et choix de la destination ; progression en octets, annulation, service de premier plan écran éteint ; nettoyage d'une extraction interrompue ; noms des ZIP Windows ; encodage de la visionneuse texte |
@@ -1066,9 +1177,10 @@ pas l'appareil en main. Ce qu'il ne doit jamais pouvoir faire : lire le stockage
 **1. Liaison sur une interface locale uniquement** — `NetworkUtil.localAddress()`,
 `ShareRepository.start()`.
 Le serveur ne s'ouvre que sur Wi-Fi, point d'accès ou Ethernet USB, et seulement sur une
-adresse privée. Les interfaces de données mobiles (`rmnet`, `ccmni`, `pdp`, `clat`) et de
-tunnel (`tun`, `wg`, `ipsec`) sont **exclues**, et `onLocalNetwork()` exige le transport
-Wi-Fi ou Ethernet. Jusqu'à la 2.0.2 elles étaient seulement reléguées en dernier choix :
+adresse privée. Le transport est demandé à Android pour le réseau **qui porte l'interface**,
+au démarrage comme à la reprise (2.7.0). Les interfaces de données mobiles (`rmnet`,
+`ccmni`, `pdp`, `clat`) et de tunnel (`tun`, `wg`, `ipsec`) sont **exclues**, et
+`onLocalNetwork()` exige le transport Wi-Fi ou Ethernet. Jusqu'à la 2.0.2 elles étaient seulement reléguées en dernier choix :
 Wi-Fi coupé et données mobiles actives, le serveur se liait à l'interface de l'opérateur.
 Chez ceux qui attribuent une adresse routable, le téléphone devenait joignable **depuis
 Internet**.
@@ -1085,8 +1197,9 @@ l'on a tapé `http://192.168.x.y:8036` envoie toujours une IP littérale.
 **4. Contrôle d'origine** — `originAllowed()`.
 Ferme la falsification de requête entre sites (CSRF). La barrière 3 ne suffit pas : une
 page hostile peut viser l'IP directement, et le navigateur enverra alors le bon `Host`.
-On vérifie `Sec-Fetch-Site`, puis `Origin`, puis `Referer`. Une requête **sans aucun de
-ces en-têtes** est acceptée : c'est un client non navigateur — l'application elle-même,
+On vérifie `Sec-Fetch-Site`, puis `Origin`, puis `Referer`. En pratique c'est `Origin` qui
+travaille : les navigateurs n'envoient `Sec-Fetch-Site` que vers une adresse sécurisée, donc
+jamais vers `http://192.168.x.y`. Une requête **sans aucun de ces en-têtes** est acceptée : c'est un client non navigateur — l'application elle-même,
 un gestionnaire de téléchargement — qu'une page web ne peut pas piloter, ce qui est
 précisément la menace visée. Sans ce contrôle, n'importe quel site consulté pendant que
 le partage tournait pouvait déposer des fichiers sur le téléphone.
@@ -1130,7 +1243,8 @@ Les délais d'attente sont **deux** depuis la 2.4.0 : 20 s sur les en-têtes, 18
 corps ou une réponse. C'est la première qui compte contre une connexion ouverte pour ne
 rien dire (« Slowloris ») ; la seconde n'est atteinte que par un transfert déjà engagé,
 et vingt secondes n'y suffisaient pas écran éteint, quand le Wi-Fi passe en économie
-d'énergie et fait des pauses de plusieurs dizaines de secondes.
+d'énergie et fait des pauses de plusieurs dizaines de secondes. Java n'applique ces délais
+qu'aux lectures : une réponse que le client ne lit pas est coupée par `dropStalled()` (2.7.0).
 
 ### 12.3 Les transferts entre appareils Android
 
@@ -1140,13 +1254,16 @@ Quatre vérifications rendent cette acceptation contraignante, et non un blanc-s
 
 1. la proposition doit exister et être **acceptée** ;
 2. l'envoi doit venir de **la même adresse** que la proposition ;
-3. le nom du fichier doit figurer dans **la liste montrée à l'utilisateur** ;
+3. le nom du fichier doit figurer dans la liste annoncée (1 000 noms au plus, assainis à
+   l'annonce ; la fenêtre les montre tous) ;
 4. le volume est **réservé atomiquement** (`ShareOffer.reserve`) avant toute écriture — un
    simple « vérifier puis incrémenter » laissait passer autant de requêtes qu'il y a de
    fils, et une seule acceptation autorisait douze fois le volume annoncé.
 
 Une proposition dont tous les fichiers sont arrivés est **fermée** : elle ne doit pas
-rester un droit d'écriture dormant.
+rester un droit d'écriture dormant. Sans réponse, elle disparaît au bout de 90 secondes. Au-delà
+de 1 000 fichiers ou de 64 Gio, elle est refusée (413) sans rien demander à personne ; un
+appareil refusé ne peut pas redemander avant deux minutes (429, `REFUSAL_MS`).
 
 > `/api/hello` a été **supprimé en 2.1.0** : point d'entrée sans authentification, qui
 > annonçait le modèle du téléphone à quiconque sondait le port, et qu'aucun appelant
@@ -1211,8 +1328,10 @@ l'utilisateur saisit lui-même (serveur SMB) ou vers un pair qu'il a choisi.
 
 ### 12.8 Renommer et supprimer depuis la page web (2.2.0)
 
-`/api/rename`, `/api/delete` et, depuis la 2.5.0, `/api/move` sont les **seules routes
-qui modifient ce qui existe déjà** sur le téléphone.
+`/api/rename`, `/api/delete`, `/api/move` (2.5.0) et **`/api/upload` avec `mode=replace`**
+sont les seules routes qui modifient ce qui existe déjà sur le téléphone. La dernière
+échappait à l'interrupteur jusqu'à la 2.7.0 : réglage coupé, la page pouvait encore écraser
+un fichier. Sans l'autorisation, le dépôt garde désormais les deux versions.
 Elles franchissent toutes les barrières de 12.2 — dont la session et le contrôle
 d'origine — puis deux de plus, propres à elles :
 
@@ -1237,7 +1356,7 @@ d'abord demander la permission au serveur (requête préalable `OPTIONS`), à la
 ne répondons jamais. Une page hostile ne peut donc pas fabriquer ces requêtes, même sur
 un navigateur ancien qui n'enverrait ni `Sec-Fetch-Site` ni `Origin` — le cas que le
 contrôle d'origine laisse passer, puisqu'il accepte les clients non navigateurs. Cette
-exigence est limitée à ces deux routes : l'imposer au téléchargement casserait les
+exigence est limitée à ces routes : l'imposer au téléchargement casserait les
 gestionnaires de téléchargement, qui sont des clients légitimes.
 
 Le reste tient en quatre règles :
@@ -1247,10 +1366,10 @@ Le reste tient en quatre règles :
 - **Pas de suivi de lien symbolique** : la suppression réutilise
   `FileOperations.deleteRecursive`, qui efface le lien et jamais sa cible. C'est
   exactement le défaut qui, en 1.2, aurait effacé tout le stockage interne.
-- **Aucun corps tronqué n'est interprété.** `readBody` s'arrête au budget donné sans le
-  dire : « /sdcard/Photos/vacances2024.jpg » amputé donne « /sdcard/Photos/vacances »,
-  qui peut exister et désigner autre chose. Un `Content-Length` trop grand est donc
-  refusé (413), jamais deviné — et la page envoie ses suppressions par paquets de cent
+- **Aucun corps tronqué n'est interprété.** Jusqu'à la 2.7.0, `readBody` s'arrêtait au budget
+  donné, ou à la coupure de la connexion, sans le dire : « /sdcard/Photos/vacances2024.jpg »
+  amputé donne « /sdcard/Photos/vacances », qui peut exister et désigner autre chose. Un
+  `Content-Length` trop grand est donc refusé (413), un corps coupé aussi — et la page envoie ses suppressions par paquets de cent
   pour rester loin de la limite. Le serveur borne à 500 chemins par requête.
 - **Un renommage ne peut pas faire disparaître une entrée.** Un nom commençant par un
   point est refusé et non assaini : le listage masque les fichiers cachés, si bien qu'un
@@ -1292,6 +1411,8 @@ rattrapé **avant** d'atteindre l'appareil :
 
 | **2.5.1** | ⚠️ **La sélection de la page web ne marchait plus depuis la 2.5.0** : un correctif avait inséré le compteur de résultats de recherche dans `toggle()` au lieu de `render()` — le motif visé figurait d'abord à la fin de `toggle()`. Chaque case cochée levait `ReferenceError: searching is not defined` : ligne surlignée, mais barre d'outils jamais activée. Trouvé en préparant les captures de la page de présentation ; la 2.5.0 n'avait pas été éprouvée dans un navigateur. Leçon : **toute modification de `index.html` passe par un test navigateur, sans exception**, et un patch par motif textuel doit viser un ancrage unique |
 
+| **2.7.0** | Relecture complète de l'application déjà livrée, et non du seul changement. ⚠️ **Déplacer effaçait ce qui n'avait pas été copié** : un fichier arrivé dans le dossier pendant la copie, ou deux éléments du même nom venus de dossiers différents. ⚠️ **Le coffre pouvait se vider** : index écrit sur place, donc perdu à la première coupure, puis réécrit vide ; créer le coffre deux fois remplaçait sa clé. ⚠️ **Une archive piégée pouvait écrire hors de son dossier** : le `..` était cherché avant de retirer les caractères invisibles. ⚠️ **Le partage pouvait se rouvrir sur les données mobiles** à l'instant où le Wi-Fi tombait. ⚠️ **Arrêt au lancement**, une fois sur soixante. Leçon : la revue d'un changement ne voit pas les défauts qui étaient déjà là — relire tout, de temps en temps, et prouver chaque défaut par un essai qui échoue |
+
 **La revue avant livraison n'est pas une formalité : elle a évité une perte totale du
 stockage de l'utilisateur, une corruption silencieuse de fichiers, et l'exposition du
 téléphone sur Internet.** La conserver dans le cycle de livraison.
@@ -1317,7 +1438,11 @@ téléphone sur Internet.** La conserver dans le cycle de livraison.
 4. Vérifier les faits avant de conclure. Exemple : devant l'erreur « package en conflit »,
    la comparaison des certificats a montré que l'hypothèse évidente (signatures
    différentes) était fausse.
-5. Écrire les commentaires du code en français, et **expliquer le pourquoi** — les
+5. **Essais sur appareil** (`app/src/androidTest`) : sur un émulateur, jamais sur un téléphone
+   qui sert. Le type de construction `audit` s'installe à côté de l'application
+   (`com.filemanager36.app.audit`) sans toucher à ses données. Ne pas employer les tâches
+   Gradle `connected…` : elles visent tous les appareils branchés, et désinstallent.
+6. Écrire les commentaires du code en français, et **expliquer le pourquoi** — les
    commentaires de ce projet documentent les pièges Android, ce sont eux qui empêchent la
    réintroduction des bogues.
 
@@ -1333,7 +1458,7 @@ téléphone sur Internet.** La conserver dans le cycle de livraison.
   premier accès SMB ne se distingue d'un APK sain qu'à l'usage. À tenter dans une
   itération dédiée, avec les `-keep` nécessaires **et un test sur appareil réel**, jamais
   en même temps que d'autres changements.
-- **Découper `FmViewModel`** (1852 lignes) en états délégués par domaine. Le ViewModel
+- **Découper `FmViewModel`** (2554 lignes) en états délégués par domaine. Le ViewModel
   unique est un choix assumé (section 4), mais le fichier est devenu long. C'est le
   changement le plus risqué envisageable sur ce projet : il touche tout l'état de
   l'application d'un coup, et rend impossible d'attribuer une régression. À faire seul,
@@ -1354,13 +1479,13 @@ téléphone sur Internet.** La conserver dans le cycle de livraison.
   les grosses archives (45 Gio pour celle de l'utilisateur).
 - Compresser en 7z (ou ZIP chiffré AES), et pas seulement en ZIP simple.
 - Installer les APK fractionnés `.xapk` / `.apks` / `.apkm` par `PackageInstaller.Session`.
-- Copies et déplacements longs dans `OperationService` (écran éteint, annulation), comme
-  l'extraction.
 - Indexation MediaStore des fichiers extraits (photos et musique visibles dans les autres
   applications sans attendre le balayage du système).
 - Non retenus : ISO (pas de bibliothèque Java pure maintenue), Zstandard (`.zst`, natif
   uniquement — zstd-jni), RAR en écriture (format propriétaire).
-- Annulation des copies et suppressions longues (l'extraction l'a depuis la 2.6.0).
+- **Coffre** : augmenter le nombre d'itérations PBKDF2 demande de réemballer la clé au
+  prochain déverrouillage.
+- **Lecteurs réseau et cloud** : aucun essai automatique contre un vrai serveur.
 
 *Fait en 2.1.0, précédemment sur cette liste : vérification d'espace disque avant
 extraction d'une grosse archive. Fait en 2.4.0 : tests JVM de `SafeName` (9 cas, dont

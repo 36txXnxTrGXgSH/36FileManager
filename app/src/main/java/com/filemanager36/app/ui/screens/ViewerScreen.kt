@@ -4,15 +4,18 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -30,6 +33,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,7 +47,6 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -70,16 +74,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.filemanager36.app.data.FileItem
 import com.filemanager36.app.ui.FmViewModel
+import com.filemanager36.app.ui.components.FavoriteIcon
 import com.filemanager36.app.util.FileKind
 import com.filemanager36.app.util.FileKinds
 import com.filemanager36.app.util.Formatters
@@ -109,9 +118,23 @@ fun ViewerOverlay(vm: FmViewModel) {
         pageCount = { items.size }
     )
     var chromeVisible by remember { mutableStateOf(true) }
+    var bannerHeight by remember { mutableStateOf(112.dp) }
     var zoomed by remember { mutableStateOf(false) }
 
     BackHandler { vm.closeViewer() }
+
+    val density = LocalDensity.current
+    // L'heure et la batterie, sombres en thème clair, disparaissaient sur le fond noir.
+    val activity = LocalView.current.context as? ComponentActivity
+    val dark = isSystemInDarkTheme()
+    // La configuration aussi : tourner le téléphone fait reposer par l'activité les couleurs du thème.
+    DisposableEffect(dark, LocalConfiguration.current) {
+        activity?.enableEdgeToEdge(
+            SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            SystemBarStyle.dark(AndroidColor.argb(0x80, 0, 0, 0))
+        )
+        onDispose { activity?.enableEdgeToEdge() }
+    }
 
     LaunchedEffect(pagerState) {
         // settledPage et non currentPage : ce dernier bascule dès la moitié du geste.
@@ -188,7 +211,7 @@ fun ViewerOverlay(vm: FmViewModel) {
                     )
                 }
                 else -> if (FileKinds.isText(item.name)) {
-                    TextPage(item = item, onTap = { chromeVisible = !chromeVisible })
+                    TextPage(item = item, top = bannerHeight, onTap = { chromeVisible = !chromeVisible })
                 } else {
                     UnsupportedPage(
                         item = item,
@@ -204,8 +227,9 @@ fun ViewerOverlay(vm: FmViewModel) {
                 Modifier
                     .align(Alignment.TopCenter)
                     .background(Color.Black.copy(alpha = 0.55f))
-                    .windowInsetsPadding(WindowInsets.systemBars)
+                    .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
                     .fillMaxWidth()
+                    .onSizeChanged { bannerHeight = with(density) { it.height.toDp() } }
             ) {
                 Row(
                     Modifier
@@ -216,31 +240,14 @@ fun ViewerOverlay(vm: FmViewModel) {
                     IconButton(onClick = { vm.closeViewer() }) {
                         Icon(Icons.Filled.Close, "Fermer", tint = Color.White)
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            current.name,
-                            color = Color.White,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            "${pagerState.currentPage + 1} / ${items.size} · ${Formatters.size(current.size)}",
-                            color = Color.White.copy(alpha = 0.7f),
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
+                    Spacer(Modifier.weight(1f))
                     if (FileKinds.of(current.name, false) == FileKind.IMAGE) {
                         IconButton(onClick = { ShareUtil.edit(context, current.file) }) {
                             Icon(Icons.Filled.Edit, "Modifier l'image", tint = Color.White)
                         }
                     }
                     IconButton(onClick = { vm.toggleFavorite(current) }) {
-                        Icon(
-                            Icons.Filled.Star, "Favori",
-                            tint = if (vm.isFavorite(current.path)) Color(0xFFF5B301)
-                            else Color.White.copy(alpha = 0.7f)
-                        )
+                        FavoriteIcon(vm.isFavorite(current.path), 24.dp, onDark = true, off = Color.White)
                     }
                     IconButton(onClick = { ShareUtil.share(context, listOf(current.file)) }) {
                         Icon(Icons.Filled.Share, "Partager", tint = Color.White)
@@ -252,6 +259,22 @@ fun ViewerOverlay(vm: FmViewModel) {
                         Icon(Icons.Filled.Info, "Informations", tint = Color.White)
                     }
                 }
+                // Sur sa propre ligne : entre six boutons, il restait la place d'écrire « IMG_2… ».
+                Text(
+                    current.name,
+                    Modifier.padding(horizontal = 16.dp),
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${pagerState.currentPage + 1} / ${items.size} · ${Formatters.size(current.size)}",
+                    Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1
+                )
             }
         }
     }
@@ -276,9 +299,19 @@ private fun ImagePage(
     var offsetY by remember(item.path) { mutableFloatStateOf(0f) }
     var boxSize by remember(item.path) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
 
+    // Relue au retour dans l'application si le fichier a changé : la retouche enregistrée par
+    // l'éditeur du téléphone semblait sinon perdue.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(item.path) {
-        val loaded = withContext(Dispatchers.IO) { Thumbnails.loadFull(item.file) }
-        if (loaded == null) failed = true else bitmap = loaded
+        var seen = -1L
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val stamp = withContext(Dispatchers.IO) { item.file.lastModified() }
+            if (stamp != seen) {
+                val loaded = withContext(Dispatchers.IO) { Thumbnails.loadFull(item.file) }
+                seen = stamp
+                if (loaded != null) { bitmap = loaded; failed = false } else failed = bitmap == null
+            }
+        }
     }
 
     LaunchedEffect(scale) { onZoomChanged(scale > 1.02f) }
@@ -290,8 +323,9 @@ private fun ImagePage(
             // tactile — hors de l'écran, sans aucun moyen de la ramener.
             val maxX = (boxSize.width * (scale - 1f)) / 2f
             val maxY = (boxSize.height * (scale - 1f)) / 2f
-            offsetX = (offsetX + panChange.x).coerceIn(-maxX, maxX)
-            offsetY = (offsetY + panChange.y).coerceIn(-maxY, maxY)
+            // Le geste arrive dans le repère de l'image agrandie : ramené à l'écran, elle suit le doigt.
+            offsetX = (offsetX + panChange.x * scale).coerceIn(-maxX, maxX)
+            offsetY = (offsetY + panChange.y * scale).coerceIn(-maxY, maxY)
         } else {
             offsetX = 0f; offsetY = 0f
         }
@@ -434,7 +468,7 @@ private fun MediaHandoffPage(item: FileItem, subtitle: String, onTap: () -> Unit
     // grosse vidéo retardait de plusieurs secondes l'affichage des applications.
     LaunchedEffect(item.path) {
         launch {
-            preview = withContext(Dispatchers.IO) { Thumbnails.load(context, item.file, kind) }
+            preview = Thumbnails.preview(item.file, kind)
         }
         launch {
             apps = withContext(Dispatchers.IO) { ShareUtil.openers(context, item.file) }
@@ -581,7 +615,7 @@ private fun MediaHandoffPage(item: FileItem, subtitle: String, onTap: () -> Unit
  * répond pas ».
  */
 @Composable
-private fun TextPage(item: FileItem, onTap: () -> Unit) {
+private fun TextPage(item: FileItem, top: Dp, onTap: () -> Unit) {
     val context = LocalContext.current
     var lines by remember(item.path) { mutableStateOf<List<String>?>(null) }
     var truncated by remember(item.path) { mutableStateOf(false) }
@@ -651,7 +685,9 @@ private fun TextPage(item: FileItem, onTap: () -> Unit) {
                 .background(Color(0xFF101418))
                 .windowInsetsPadding(WindowInsets.systemBars)
                 .pointerInput(item.path) { detectTapGestures { onTap() } },
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 64.dp)
+            // Le haut laisse la place du bandeau, dont la hauteur suit la police : il cachait les
+            // premières lignes.
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = top + 8.dp, bottom = 64.dp)
         ) {
             if (loaded.isEmpty() || (loaded.size == 1 && loaded[0].isEmpty())) {
                 item {

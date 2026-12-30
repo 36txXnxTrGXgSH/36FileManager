@@ -38,3 +38,5 @@ Liste complète : [NOTICE.md](../NOTICE.md).
 1. Refaire la liste des bibliothèques : `./gradlew :app:dependencies --configuration releaseRuntimeClasspath`.
 2. Refuser toute nouvelle dépendance GPL ou AGPL ; une bibliothèque LGPL doit rester remplaçable par l'utilisateur.
 3. Joindre `LICENSE` et `NOTICE.md` à ce qui est distribué.
+4. Compléter `app/src/main/assets/licences.txt`, montré dans l'application (appui sur le titre de l'accueil, puis « Licences »).
+   `LicencesTest` échoue s'il y manque un composant de `NOTICE.md`.

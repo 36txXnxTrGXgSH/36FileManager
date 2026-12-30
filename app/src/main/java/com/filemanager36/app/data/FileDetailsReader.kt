@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.os.ParcelFileDescriptor
 import com.filemanager36.app.util.ApkUtil
 import com.filemanager36.app.util.Formatters
+import com.filemanager36.app.util.PdfLock
 import java.io.File
 import java.io.FileInputStream
 import java.nio.file.Files
@@ -181,8 +182,10 @@ object FileDetailsReader {
 
     private fun pdf(file: File, out: MutableList<Pair<String, String>>) {
         try {
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-                PdfRenderer(fd).use { out += "Pages" to Formatters.count(it.pageCount) }
+            synchronized(PdfLock.lock) {
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                    PdfRenderer(fd).use { out += "Pages" to Formatters.count(it.pageCount) }
+                }
             }
         } catch (e: SecurityException) {
             out += "PDF" to "protégé par mot de passe"

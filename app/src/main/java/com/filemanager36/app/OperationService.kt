@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 
@@ -32,18 +31,26 @@ class OperationService : Service() {
         // le service doit passer au premier plan dans les secondes qui suivent, même s'il
         // s'arrête aussitôt — sinon Android tue le processus.
         runCatching { startForeground(NOTIF_ID, build(this, lastTitle, lastText, lastPercent)) }
+        ready = true
+        if (stopWhenReady) {
+            stopWhenReady = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        when (intent?.action) {
-            ACTION_CANCEL -> { onCancel?.invoke(); return START_NOT_STICKY }
-            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_CANCEL) {
+            // « Annuler » touché alors que tout vient de finir : personne d'autre n'arrêterait
+            // le service, et sa notification resterait affichée.
+            onCancel?.invoke() ?: stopSelf()
+            return START_NOT_STICKY
         }
         if (wakeLock == null) {
             runCatching {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "36fm:operation").apply {
                     setReferenceCounted(false)
-                    // Garde-fou : jamais plus de six heures, même si l'arrêt se perdait.
-                    acquire(6L * 60 * 60 * 1000)
+                    // Garde-fou : jamais plus d'un jour, même si l'arrêt se perdait.
+                    acquire(24L * 60 * 60 * 1000)
                 }
             }
         }
@@ -58,12 +65,20 @@ class OperationService : Service() {
 
     companion object {
         private const val CHANNEL = "operations"
-        private const val NOTIF_ID = 3602
+        /** 3601 : partage ; 3700 à 3955 : propositions d'envoi (voir ShareRepository). */
+        private const val NOTIF_ID = 3600
         private const val ACTION_CANCEL = "com.filemanager36.app.CANCEL_OPERATION"
-        private const val ACTION_STOP = "com.filemanager36.app.STOP_OPERATION"
 
         /** Appelé par le bouton « Annuler » de la notification. */
         @Volatile var onCancel: (() -> Unit)? = null
+
+        /**
+         * Le dernier démarrage est arrivé jusqu'au service. Arrêter celui-ci avant ferme
+         * l'application d'autorité (« did not then call startForeground ») : pour une opération
+         * de quelques millisecondes, c'est lui qui s'arrête, dès qu'il a démarré.
+         */
+        private var ready = false
+        private var stopWhenReady = false
 
         @Volatile private var lastTitle = "Opération en cours"
         @Volatile private var lastText = ""
@@ -71,10 +86,11 @@ class OperationService : Service() {
 
         fun start(context: Context, title: String) {
             lastTitle = title; lastText = ""; lastPercent = -1
+            ready = false
+            stopWhenReady = false
             val intent = Intent(context, OperationService::class.java)
             runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
-                else context.startService(intent)
+                context.startForegroundService(intent)
             }
         }
 
@@ -89,17 +105,16 @@ class OperationService : Service() {
 
         fun stop(context: Context) {
             onCancel = null
-            runCatching { context.stopService(Intent(context, OperationService::class.java)) }
+            if (ready) runCatching { context.stopService(Intent(context, OperationService::class.java)) }
+            else stopWhenReady = true
         }
 
         private fun build(context: Context, title: String, text: String, percent: Int): Notification {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL, "Opérations en cours", NotificationManager.IMPORTANCE_LOW)
-                        .apply { description = "Extractions et autres opérations longues" }
-                )
-            }
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Opérations en cours", NotificationManager.IMPORTANCE_LOW)
+                    .apply { description = "Extractions et autres opérations longues" }
+            )
             val open = PendingIntent.getActivity(
                 context, 0,
                 Intent(context, MainActivity::class.java)
@@ -111,9 +126,7 @@ class OperationService : Service() {
                 Intent(context, OperationService::class.java).setAction(ACTION_CANCEL),
                 PendingIntent.FLAG_IMMUTABLE
             )
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                Notification.Builder(context, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(context)
-            return builder
+            return Notification.Builder(context, CHANNEL)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_download)

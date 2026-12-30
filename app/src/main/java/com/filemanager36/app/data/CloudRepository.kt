@@ -8,7 +8,7 @@ import android.provider.DocumentsContract
 import com.filemanager36.app.util.SafeName
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.IOException
 
 /**
  * Accès aux espaces cloud (Google Drive, OneDrive, Dropbox, Nextcloud…) par
@@ -168,45 +168,77 @@ class CloudRepository(context: Context) {
         treeUri: Uri,
         item: CloudItem,
         destDir: File,
-        // `depth` est placé avant `onProgress` pour que la lambda finale des appelants
-        // continue de désigner le rappel de progression.
-        depth: Int = 0,
+        isCancelled: () -> Boolean = { false },
         onProgress: (String) -> Unit = {}
     ): Result<File> = runCatching {
         if (!destDir.exists()) destDir.mkdirs()
-        if (depth > MAX_DEPTH) error("Arborescence cloud trop profonde")
-        val safe = SafeName.orDefault(item.name, "document")
-        if (item.isDirectory) {
-            val sub = FileOperations.uniqueTarget(destDir, safe).apply { mkdirs() }
-            list(treeUri, item.documentId, showHidden = true, sortField = SortField.NAME, ascending = true)
-                .forEach { child ->
-                    downloadRecursive(treeUri, child, sub, depth + 1, onProgress).getOrThrow()
-                }
-            sub
-        } else {
-            onProgress(safe)
-            val target = FileOperations.uniqueTarget(destDir, safe)
-            val uri = documentUri(treeUri, item.documentId)
-            resolver.openInputStream(uri).use { input ->
-                requireNotNull(input) { "Lecture impossible : ${item.name}" }
-                FileOutputStream(target).use { out -> input.copyTo(out, 128 * 1024) }
-            }
-            target
-        }
+        val problems = mutableListOf<String>()
+        fetch(treeUri, item, destDir, 0, problems, isCancelled, onProgress)
+            .also { FileOperations.throwIfMissing(problems) }
     }
 
+    private fun fetch(
+        treeUri: Uri,
+        item: CloudItem,
+        destDir: File,
+        depth: Int,
+        problems: MutableList<String>,
+        isCancelled: () -> Boolean,
+        onProgress: (String) -> Unit
+    ): File {
+        if (isCancelled()) throw FileOperations.TransferCancelled()
+        if (depth > MAX_DEPTH) throw IOException("arborescence cloud trop profonde")
+        val safe = FileOperations.storableName(destDir, SafeName.orDefault(item.name, "document"))
+        val target = FileOperations.uniqueTarget(destDir, safe)
+        if (!item.isDirectory) {
+            onProgress(safe)
+            return save(documentUri(treeUri, item.documentId), target, item.size, item.lastModified, isCancelled)
+        }
+        if (!target.mkdirs()) throw IOException("dossier impossible à créer : $safe")
+        for (child in list(treeUri, item.documentId, showHidden = true, sortField = SortField.NAME, ascending = true)) {
+            try {
+                fetch(treeUri, child, target, depth + 1, problems, isCancelled, onProgress)
+            } catch (e: FileOperations.TransferCancelled) {
+                throw e
+            } catch (e: Exception) {
+                // Un document refusé (format propre au fournisseur) n'arrête pas les autres.
+                problems += "${child.name} (${e.message})"
+            }
+        }
+        return target
+    }
+
+    /** [size] : taille annoncée, 0 si le fournisseur ne la connaît pas. */
+    private fun save(uri: Uri, target: File, size: Long, modified: Long, isCancelled: () -> Boolean): File {
+        val written = FileOperations.writeWhole(target) { out ->
+            val copied = resolver.openInputStream(uri).use { input ->
+                FileOperations.pump(requireNotNull(input) { "lecture impossible" }, out, isCancelled)
+            }
+            // [size] vient de la liste à l'écran : le document a pu être raccourci depuis.
+            if (copied < size && copied < sizeAndDate(uri).first.let { if (it > 0) it else size }) throw IOException("transfert incomplet")
+        }
+        if (modified > 0) written.setLastModified(modified)
+        return written
+    }
+
+    /** Taille et date annoncées par le fournisseur, 0 quand il ne les donne pas. */
+    private fun sizeAndDate(uri: Uri): Pair<Long, Long> = runCatching {
+        resolver.query(uri, null, null, null, null)?.use { c ->
+            fun number(column: String) = c.getColumnIndex(column).let { if (it < 0 || c.isNull(it)) 0L else c.getLong(it) }
+            if (c.moveToFirst()) number(DocumentsContract.Document.COLUMN_SIZE) to number(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            else null
+        }
+    }.getOrNull() ?: (0L to 0L)
+
     /** Copie un fichier ouvert par le sélecteur système vers le stockage local. */
-    fun importUri(uri: Uri, destDir: File): Result<File> = runCatching {
+    fun importUri(uri: Uri, destDir: File, isCancelled: () -> Boolean = { false }): Result<File> = runCatching {
         if (!destDir.exists()) destDir.mkdirs()
         val name = SafeName.orDefault(
             displayName(uri).orEmpty(), "document_${System.currentTimeMillis()}"
         )
-        val target = FileOperations.uniqueTarget(destDir, name)
-        resolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "Lecture impossible" }
-            FileOutputStream(target).use { out -> input.copyTo(out, 128 * 1024) }
-        }
-        target
+        val target = FileOperations.uniqueTarget(destDir, FileOperations.storableName(destDir, name))
+        val (size, modified) = sizeAndDate(uri)
+        save(uri, target, size, modified, isCancelled)
     }
 
     fun displayName(uri: Uri): String? = runCatching {
@@ -219,20 +251,48 @@ class CloudRepository(context: Context) {
         treeUri: Uri,
         parentDocumentId: String,
         local: File,
+        isCancelled: () -> Boolean = { false },
         onProgress: (String) -> Unit = {}
     ): Result<Unit> = runCatching {
-        if (local.isDirectory) {
-            val childId = createFolder(treeUri, parentDocumentId, local.name).getOrThrow()
-            local.listFiles()?.forEach { uploadRecursive(treeUri, childId, it, onProgress).getOrThrow() }
-        } else {
+        val problems = mutableListOf<String>()
+        send(treeUri, parentDocumentId, local, problems, isCancelled, onProgress)
+        FileOperations.throwIfMissing(problems)
+    }
+
+    private fun send(
+        treeUri: Uri,
+        parentDocumentId: String,
+        local: File,
+        problems: MutableList<String>,
+        isCancelled: () -> Boolean,
+        onProgress: (String) -> Unit
+    ) {
+        if (isCancelled()) throw FileOperations.TransferCancelled()
+        if (!local.isDirectory) {
             onProgress(local.name)
             val parentUri = documentUri(treeUri, parentDocumentId)
-            val mime = FileOperations.mimeOf(local)
-            val created = DocumentsContract.createDocument(resolver, parentUri, mime, local.name)
-                ?: error("Création refusée : ${local.name}")
-            resolver.openOutputStream(created).use { out ->
-                requireNotNull(out) { "Écriture impossible : ${local.name}" }
-                FileInputStream(local).use { input -> input.copyTo(out, 128 * 1024) }
+            val created = DocumentsContract.createDocument(resolver, parentUri, FileOperations.mimeOf(local), local.name)
+                ?: throw IOException("création refusée")
+            try {
+                resolver.openOutputStream(created).use { out ->
+                    FileInputStream(local).use { FileOperations.pump(it, requireNotNull(out) { "écriture impossible" }, isCancelled) }
+                }
+            } catch (e: Throwable) {
+                // Pas de moitié de fichier sous le nom du fichier.
+                runCatching { DocumentsContract.deleteDocument(resolver, created) }
+                throw e
+            }
+            return
+        }
+        val folder = createFolder(treeUri, parentDocumentId, local.name).getOrThrow()
+        val children = local.listFiles() ?: throw IOException("dossier illisible : ${local.name}")
+        for (child in children) {
+            try {
+                send(treeUri, folder, child, problems, isCancelled, onProgress)
+            } catch (e: FileOperations.TransferCancelled) {
+                throw e
+            } catch (e: Exception) {
+                problems += "${child.name} (${e.message})"
             }
         }
     }

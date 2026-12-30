@@ -2,6 +2,7 @@ package com.filemanager36.app
 
 import android.app.Application
 import android.os.Environment
+import com.filemanager36.app.data.CacheMarkers
 import com.filemanager36.app.data.Prefs
 import com.filemanager36.app.data.ShareRepository
 import com.filemanager36.app.util.Thumbnails
@@ -43,6 +44,7 @@ class FmApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         installCrashReporter()
+        CacheMarkers.dropStale(dataDir)
     }
 
     /**

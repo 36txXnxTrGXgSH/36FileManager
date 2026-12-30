@@ -1,5 +1,6 @@
 package com.filemanager36.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,10 +9,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,11 +20,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,7 +56,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -67,11 +69,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +86,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.filemanager36.app.data.ShareConfig
 import com.filemanager36.app.data.SharePeer
 import com.filemanager36.app.data.ShareState
@@ -86,6 +94,7 @@ import com.filemanager36.app.data.ShareTransfer
 import com.filemanager36.app.data.TransferDirection
 import com.filemanager36.app.data.TransferState
 import com.filemanager36.app.ui.FmViewModel
+import com.filemanager36.app.ui.components.ConfirmDialog
 import com.filemanager36.app.ui.components.FolderPickerDialog
 import com.filemanager36.app.ui.components.SectionTitle
 import com.filemanager36.app.ui.components.TextInputDialog
@@ -94,6 +103,7 @@ import com.filemanager36.app.util.Formatters
 private val Accent1 = Color(0xFF2D6BF0)
 private val Accent2 = Color(0xFF8B5CF6)
 private val OkGreen = Color(0xFF16A34A)
+private val OkGreenOnLight = Color(0xFF166534)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,8 +113,18 @@ fun ShareScreen(vm: FmViewModel) {
     var portDialog by remember { mutableStateOf(false) }
     var rootPicker by remember { mutableStateOf(false) }
     var inboxPicker by remember { mutableStateOf(false) }
+    var configToConfirm by remember { mutableStateOf<ShareConfig?>(null) }
+
+    /** Un réglage qui redémarre le serveur coupe les transferts et déconnecte les PC : on prévient avant. */
+    fun change(config: ShareConfig) {
+        val busy = vm.shareWebClients > 0 || vm.shareTransfers.any { it.state == TransferState.RUNNING }
+        if (busy && vm.shareState == ShareState.RUNNING && vm.restartsShare(config)) configToConfirm = config
+        else vm.updateShareConfig(context, config)
+    }
 
     val running = vm.shareState == ShareState.RUNNING
+
+    BackHandler { vm.goHome() }
 
     Scaffold(
         topBar = {
@@ -204,10 +224,22 @@ fun ShareScreen(vm: FmViewModel) {
                     vm = vm,
                     onPort = { portDialog = true },
                     onRoot = { rootPicker = true },
-                    onInbox = { inboxPicker = true }
+                    onInbox = { inboxPicker = true },
+                    onChange = ::change
                 )
             }
         }
+    }
+
+    configToConfirm?.let { config ->
+        ConfirmDialog(
+            title = "Relancer le partage",
+            message = "Ce réglage coupe les transferts en cours et déconnecte les ordinateurs. " +
+                "Il faudra y rouvrir la page.",
+            confirmLabel = "Relancer",
+            onDismiss = { configToConfirm = null },
+            onConfirm = { configToConfirm = null; vm.updateShareConfig(context, config) }
+        )
     }
 
     if (portDialog) {
@@ -223,7 +255,7 @@ fun ShareScreen(vm: FmViewModel) {
                 if (port == null || port !in 1024..65535) {
                     vm.message = "Port invalide : choisissez un nombre entre 1024 et 65535"
                 } else {
-                    vm.updateShareConfig(context, vm.shareConfig.copy(port = port))
+                    change(vm.shareConfig.copy(port = port))
                 }
             }
         )
@@ -237,7 +269,7 @@ fun ShareScreen(vm: FmViewModel) {
             onDismiss = { rootPicker = false },
             onPick = { path ->
                 rootPicker = false
-                vm.updateShareConfig(context, vm.shareConfig.copy(rootPath = path))
+                change(vm.shareConfig.copy(rootPath = path))
             }
         )
     }
@@ -263,8 +295,7 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
     val context = LocalContext.current
     // Pulsation lente du halo quand le partage est actif : la carte doit se voir
     // d'un coup d'œil depuis l'accueil comme depuis cet écran.
-    val transition = rememberInfiniteTransition(label = "halo")
-    val glow by transition.animateFloat(
+    val glow = if (!running) null else rememberInfiniteTransition(label = "halo").animateFloat(
         initialValue = 0.35f, targetValue = 0.75f,
         animationSpec = infiniteRepeatable(tween(1800), RepeatMode.Reverse),
         label = "glow"
@@ -308,7 +339,7 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (running) "Partage actif" else "Partage inactif",
+                        when { running -> "Partage actif"; vm.shareSuspended -> "Partage en pause"; else -> "Partage inactif" },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = if (running) Color.White else MaterialTheme.colorScheme.onSurface
@@ -319,6 +350,7 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                             running && vm.shareWebClients > 0 ->
                                 "${vm.shareWebClients} ordinateur(s) connecté(s)"
                             running -> "En attente d'une connexion"
+                            vm.shareSuspended -> "Éteignez-le pour qu'il ne reprenne pas"
                             else -> "Vos fichiers ne sont pas exposés"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -334,9 +366,10 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                 ) { vm.toggleShare(context) }
 
                 Switch(
-                    checked = running || vm.shareState == ShareState.STARTING,
+                    modifier = Modifier.semantics { contentDescription = "Partage réseau" },
+                    checked = running || vm.shareSuspended || vm.shareState == ShareState.STARTING,
                     onCheckedChange = {
-                        val needsNotif = !running &&
+                        val needsNotif = !running && !vm.shareSuspended &&
                             android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
                             androidx.core.content.ContextCompat.checkSelfPermission(
                                 context, android.Manifest.permission.POST_NOTIFICATIONS
@@ -377,7 +410,8 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color.White.copy(alpha = glow * 0.3f))
+                            // Voile sombre : sur un voile clair, le texte blanc ne se lisait plus au soleil.
+                            .drawBehind { drawRect(Color.Black, alpha = (glow?.value ?: 0.5f) * 0.3f) }
                             .padding(16.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -385,7 +419,7 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                                 Text(
                                     "ADRESSE À OUVRIR DANS EDGE OU FIREFOX",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.75f)
+                                    color = Color.White
                                 )
                                 Spacer(Modifier.height(4.dp))
                                 Text(
@@ -402,7 +436,7 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                                     vm.message = "Adresse copiée"
                                 }
                             }) {
-                                Icon(Icons.Filled.ContentCopy, "Copier", tint = Color.White)
+                                Icon(Icons.Filled.ContentCopy, "Copier l'adresse", tint = Color.White)
                             }
                         }
                     }
@@ -426,21 +460,34 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                             }
                             Spacer(Modifier.width(16.dp))
                         }
-                        Column(Modifier.weight(1f)) {
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black.copy(alpha = 0.12f))
+                                .padding(12.dp)
+                        ) {
                             if (vm.shareCode != null) {
                                 Text(
                                     "CODE D'ACCÈS",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.75f)
+                                    color = Color.White
                                 )
-                                Text(
-                                    vm.shareCode!!,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 30.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    letterSpacing = 5.sp
-                                )
+                                BoxWithConstraints {
+                                    // Déjà grand : il ne suit pas la police du téléphone, qui le coupait en deux
+                                    // lignes. Et il rétrécit s'il le faut : un petit écran n'en montrait que quatre
+                                    // chiffres sur six, sans le dire.
+                                    val size = minOf(28.dp, (maxWidth / 6 - 4.dp) / 0.62f)
+                                    Text(
+                                        vm.shareCode.orEmpty(),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = with(LocalDensity.current) { size.toSp() },
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        letterSpacing = with(LocalDensity.current) { 4.dp.toSp() },
+                                        maxLines = 1
+                                    )
+                                }
                                 TextButton(onClick = { vm.renewShareCode() }) {
                                     Text("Changer le code", color = Color.White)
                                 }
@@ -453,7 +500,7 @@ private fun HeroCard(vm: FmViewModel, running: Boolean, clipboard: androidx.comp
                                 Text(
                                     "Toute personne sur ce réseau peut ouvrir la page.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.85f)
+                                    color = Color.White
                                 )
                             }
                         }
@@ -517,7 +564,7 @@ private fun Step(n: Int, text: String) {
                 "$n",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
-                color = Accent1
+                color = MaterialTheme.colorScheme.onSurface
             )
         }
         Spacer(Modifier.width(12.dp))
@@ -594,14 +641,14 @@ private fun TransferRow(t: ShareTransfer) {
     ) {
         Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
             val tint = when (t.state) {
-                TransferState.DONE -> OkGreen
-                TransferState.FAILED, TransferState.REFUSED -> MaterialTheme.colorScheme.error
+                TransferState.DONE -> if (isSystemInDarkTheme()) OkGreen else OkGreenOnLight
+                TransferState.FAILED -> MaterialTheme.colorScheme.error
                 else -> if (incoming) Accent2 else Accent1
             }
             Icon(
                 when (t.state) {
                     TransferState.DONE -> Icons.Filled.CheckCircle
-                    TransferState.FAILED, TransferState.REFUSED -> Icons.Filled.ErrorOutline
+                    TransferState.FAILED -> Icons.Filled.ErrorOutline
                     else -> if (incoming) Icons.Filled.ArrowDownward else Icons.Filled.ArrowUpward
                 },
                 null, tint = tint, modifier = Modifier.size(22.dp)
@@ -611,7 +658,13 @@ private fun TransferRow(t: ShareTransfer) {
                 Text(t.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
                 Text(
                     buildString {
-                        append(if (incoming) "Reçu de " else "Envoyé à ")
+                        append(
+                            when (t.state) {
+                                TransferState.DONE -> if (incoming) "Reçu de " else "Envoyé à "
+                                TransferState.FAILED -> if (incoming) "Échec depuis " else "Échec vers "
+                                else -> if (incoming) "Arrive de " else "Part vers "
+                            }
+                        )
                         append(t.peer)
                         if (t.total > 0) {
                             append(" · ")
@@ -647,9 +700,9 @@ private fun SettingsBlock(
     vm: FmViewModel,
     onPort: () -> Unit,
     onRoot: () -> Unit,
-    onInbox: () -> Unit
+    onInbox: () -> Unit,
+    onChange: (ShareConfig) -> Unit
 ) {
-    val context = LocalContext.current
     val config = vm.shareConfig
     Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
@@ -678,7 +731,7 @@ private fun SettingsBlock(
                 trailing = if (config.rootPath.isNotBlank()) {
                     {
                         IconButton(onClick = {
-                            vm.updateShareConfig(context, config.copy(rootPath = ""))
+                            onChange(config.copy(rootPath = ""))
                         }) {
                             Icon(
                                 Icons.Filled.Close,
@@ -694,21 +747,21 @@ private fun SettingsBlock(
                 title = "Exiger un code d'accès",
                 subtitle = "Recommandé sur un Wi-Fi partagé",
                 checked = config.requireCode,
-                onCheck = { vm.updateShareConfig(context, config.copy(requireCode = it)) }
+                onCheck = { onChange(config.copy(requireCode = it)) }
             )
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             SettingToggle(
                 title = "Autoriser le dépôt de fichiers",
                 subtitle = "Le PC peut écrire sur le téléphone",
                 checked = config.allowUpload,
-                onCheck = { vm.updateShareConfig(context, config.copy(allowUpload = it)) }
+                onCheck = { onChange(config.copy(allowUpload = it)) }
             )
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             SettingToggle(
-                title = "Autoriser le renommage et la suppression",
+                title = "Autoriser à renommer, remplacer et supprimer",
                 subtitle = "Le PC peut effacer définitivement, sans corbeille",
                 checked = config.allowManage,
-                onCheck = { vm.updateShareConfig(context, config.copy(allowManage = it)) }
+                onCheck = { onChange(config.copy(allowManage = it)) }
             )
             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             SettingRow(
@@ -721,11 +774,11 @@ private fun SettingsBlock(
     }
     Text(
         if (config.allowManage)
-            "La page web peut renommer et supprimer dans le dossier partagé. La " +
+            "La page web peut renommer, remplacer et supprimer dans le dossier partagé. La " +
                 "suppression est définitive : il n'y a pas de corbeille. Coupez ce " +
                 "réglage sur un Wi-Fi que vous ne maîtrisez pas."
         else
-            "La page web ne permet ni de supprimer ni de renommer : depuis le réseau, " +
+            "La page web ne permet ni de supprimer, ni de renommer, ni de remplacer : depuis le réseau, " +
                 "on peut consulter, télécharger et déposer, rien de plus.",
         style = MaterialTheme.typography.bodySmall,
         color = if (config.allowManage) MaterialTheme.colorScheme.error
@@ -773,7 +826,11 @@ private fun SettingToggle(
     onCheck: (Boolean) -> Unit
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        // Toute la ligne est l'interrupteur : seul, il se lisait « activé » sans dire de quoi.
+        Modifier
+            .fillMaxWidth()
+            .toggleable(checked, role = Role.Switch, onValueChange = onCheck)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
@@ -784,7 +841,8 @@ private fun SettingToggle(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheck)
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -798,6 +856,8 @@ fun ShareOfferDialog(vm: FmViewModel) {
     val offer = vm.shareIncomingOffer ?: return
     androidx.compose.material3.AlertDialog(
         onDismissRequest = { vm.answerShareOffer(false) },
+        // Un appui à côté refusait l'envoi.
+        properties = DialogProperties(dismissOnClickOutside = false),
         icon = { Icon(Icons.Filled.ArrowDownward, null, tint = Accent1) },
         title = { Text("${offer.fromName} veut vous envoyer des fichiers") },
         text = {
@@ -808,20 +868,9 @@ fun ShareOfferDialog(vm: FmViewModel) {
                     fontWeight = FontWeight.Medium
                 )
                 Spacer(Modifier.height(10.dp))
-                offer.fileNames.take(6).forEach {
-                    Text(
-                        "• $it",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (offer.fileNames.size > 6) {
-                    Text(
-                        "…et ${offer.fileNames.size - 6} de plus",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                // Tous les noms, en entier : on accepte cette liste-là, pas ses six premières lignes.
+                LazyColumn(Modifier.heightIn(max = 220.dp)) {
+                    items(offer.fileNames) { Text("• $it", style = MaterialTheme.typography.bodySmall) }
                 }
                 Spacer(Modifier.height(12.dp))
                 Text(

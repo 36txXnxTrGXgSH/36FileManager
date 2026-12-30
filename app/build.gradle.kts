@@ -15,9 +15,10 @@ android {
         applicationId = "com.filemanager36.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 24
-        versionName = "2.6.2"
+        versionCode = 25
+        versionName = "2.7.0"
         vectorDrawables { useSupportLibrary = true }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // Clé de signature permanente du projet, gardée HORS du dépôt.
@@ -74,6 +75,20 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
+
+    // Version d'essai de l'audit : identique à la version finale, mais installable À CÔTÉ de
+    // la vraie application (autre identifiant) et mesurable. Jamais publiée.
+    buildTypes {
+        create("audit") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".audit"
+            versionNameSuffix = "-audit"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+            isProfileable = true
+        }
+    }
+    testBuildType = "audit"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -176,4 +191,10 @@ dependencies {
     // Tests JVM du lecteur multipart : la partie du partage réseau où une
     // erreur d'un octet corrompt silencieusement les fichiers reçus.
     testImplementation("junit:junit:4.13.2")
+
+    // Tests sur appareil (coffre-fort, ViewModel) : voir app/src/androidTest.
+    androidTestImplementation("androidx.test:runner:1.5.0") { exclude(group = "com.google.code.findbugs", module = "jsr305") }
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test:monitor:1.7.1")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
 }

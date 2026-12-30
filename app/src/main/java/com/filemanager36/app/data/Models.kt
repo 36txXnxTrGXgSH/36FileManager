@@ -137,9 +137,15 @@ data class VaultEntry(
     val size: Long,
     val addedAt: Long,
     val isDirectory: Boolean = false,
-    val format: Int = FORMAT_LEGACY
+    val format: Int = FORMAT_LEGACY,
+    /** Date de l'original, rendue à la restauration ; 0 pour les entrées d'avant la 2.7.0. */
+    val modified: Long = 0
 ) {
+    /** Contenu retrouvé sans la liste du coffre : intact, mais sous un nom de remplacement. */
+    val nameLost: Boolean get() = originalPath.isEmpty()
+
     companion object {
+        const val FORMAT_UNKNOWN = 0
         const val FORMAT_LEGACY = 1
         const val FORMAT_AUTHENTICATED = 2
     }

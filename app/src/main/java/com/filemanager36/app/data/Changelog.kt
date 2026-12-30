@@ -34,6 +34,85 @@ object Changelog {
     /** De la plus récente à la plus ancienne : c'est l'ordre d'affichage. */
     val versions: List<VersionNote> = listOf(
         VersionNote(
+            code = 25,
+            nom = "2.7.0",
+            date = "28 décembre 2026",
+            lignes = listOf(
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "Déplacer n'efface plus jamais un fichier qui n'a pas été copié en entier. " +
+                        "Deux éléments du même nom gardent chacun leur copie."
+                ),
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "L'application ne se ferme plus au hasard à l'ouverture, ni en activant " +
+                        "l'empreinte du coffre sur les téléphones anciens."
+                ),
+                LigneNote(
+                    GenreNote.NOUVEAU,
+                    "Quitter l'application n'interrompt plus une opération : on la retrouve en " +
+                        "revenant, avec son avancement et son bouton Annuler."
+                ),
+                LigneNote(
+                    GenreNote.NOUVEAU,
+                    "Coffre-fort : le code peut être changé, et le coffre se verrouille après une " +
+                        "minute hors de l'application. Son contenu n'apparaît plus dans les captures d'écran."
+                ),
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "Android 8 : ni une mise à jour, ni « Vider le cache », ni un manque de place ne " +
+                        "peuvent plus vider le coffre-fort."
+                ),
+                LigneNote(
+                    GenreNote.AMELIORE,
+                    "Rappel : le coffre n'existe que sur ce téléphone. Désinstaller l'application " +
+                        "efface ses fichiers ; sortez-les d'abord."
+                ),
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "Partage avec le PC : remplacer un fichier demande la même autorisation que " +
+                        "supprimer, et un envoi coupé laisse intacte la version du téléphone. En pause " +
+                        "faute de Wi-Fi, il ne reprend que sur le même réseau, dans les dix minutes."
+                ),
+                LigneNote(
+                    GenreNote.AMELIORE,
+                    "Page web : un envoi coupé par le Wi-Fi repart tout seul, un fichier modifié " +
+                        "n'est plus pris pour un doublon, et les noms se lisent en entier sur un " +
+                        "petit écran."
+                ),
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "Archives : accents, noms refusés par Android et RAR en plusieurs parties. Un " +
+                        "fichier endommagé est signalé, les autres sont extraits. Annuler ne retire " +
+                        "que ce que l'opération avait écrit."
+                ),
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "Là où il est impossible d'écrire, comme sur une carte SD avant Android 11, " +
+                        "l'application le dit au lieu d'échouer sans raison."
+                ),
+                LigneNote(
+                    GenreNote.CORRIGE,
+                    "Une photo prise debout s'affiche droite, sur le téléphone comme sur la page " +
+                        "web. Agrandie, elle suit le doigt."
+                ),
+                LigneNote(
+                    GenreNote.AMELIORE,
+                    "Chaque liste reprend où vous l'aviez laissée. Un dossier disparu, ou fermé par " +
+                        "Android, est annoncé comme tel et non « vide »."
+                ),
+                LigneNote(
+                    GenreNote.AMELIORE,
+                    "Supprimer nomme ce qui va l'être, à commencer par ce que le filtre ne montre plus."
+                ),
+                LigneNote(
+                    GenreNote.AMELIORE,
+                    "Les messages ne passent plus sous le clavier ni sous les boutons du téléphone. " +
+                        "Grande police, téléphone couché et lecteurs d'écran sont pris en compte."
+                )
+            )
+        ),
+        VersionNote(
             code = 24,
             nom = "2.6.2",
             date = "25 novembre 2026",

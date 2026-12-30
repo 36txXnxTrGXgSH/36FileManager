@@ -9,9 +9,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,34 +21,22 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.automirrored.filled.DriveFileMove
-import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.SelectAll
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -79,16 +68,23 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.filemanager36.app.data.SortField
 import com.filemanager36.app.data.ViewMode
 import com.filemanager36.app.ui.FmViewModel
+import com.filemanager36.app.ui.components.CheckedCount
 import com.filemanager36.app.ui.components.ConfirmDialog
 import com.filemanager36.app.ui.components.EmptyState
+import com.filemanager36.app.ui.components.FavoriteIcon
 import com.filemanager36.app.ui.components.FileGridCell
 import com.filemanager36.app.ui.components.FileRow
 import com.filemanager36.app.ui.components.FolderPickerDialog
 import com.filemanager36.app.ui.components.SelectionActionItems
+import com.filemanager36.app.ui.components.SortMenuItems
 import com.filemanager36.app.ui.components.TextInputDialog
+import com.filemanager36.app.ui.components.describeSelection
+import com.filemanager36.app.ui.components.rememberPathScroll
+import com.filemanager36.app.ui.components.titleBarHeight
+import com.filemanager36.app.ui.rememberGridState
+import com.filemanager36.app.ui.rememberListState
 import com.filemanager36.app.data.StorageRepo
 import java.io.File
 
@@ -115,6 +111,7 @@ fun BrowserScreen(vm: FmViewModel) {
                 title = "Renommer",
                 label = "Nouveau nom",
                 initial = File(target).name,
+                keepExtension = !File(target).isDirectory,
                 onDismiss = { renameDialog = false },
                 onConfirm = { vm.rename(target, it); renameDialog = false }
             )
@@ -133,11 +130,12 @@ fun BrowserScreen(vm: FmViewModel) {
 
     if (compressDialog) {
         val suggested = if (vm.selected.size == 1) File(vm.selected.first()).nameWithoutExtension
-        else File(vm.currentPath).name.ifBlank { "archive" }
+        else StorageRepo.labelOf(vm.currentPath, vm.volumes)
         TextInputDialog(
             title = "Compresser en ZIP",
             label = "Nom de l'archive",
             initial = "$suggested.zip",
+            keepExtension = true,
             onDismiss = { compressDialog = false },
             onConfirm = { vm.compressSelection(it); compressDialog = false }
         )
@@ -147,7 +145,8 @@ fun BrowserScreen(vm: FmViewModel) {
         ConfirmDialog(
             title = "Supprimer",
             message = "Supprimer définitivement ${vm.selected.size} élément(s) ? " +
-                "Les dossiers seront supprimés avec tout leur contenu.",
+                "Les dossiers seront supprimés avec tout leur contenu.\n" +
+                describeSelection(vm.selected, vm.visibleEntries),
             confirmLabel = "Supprimer",
             destructive = true,
             onDismiss = { deleteDialog = false },
@@ -163,8 +162,7 @@ fun BrowserScreen(vm: FmViewModel) {
             startPath = vm.currentPath,
             onDismiss = { movePicker = false; copyPicker = false },
             onPick = { dest ->
-                if (isMove) vm.cutSelection() else vm.copySelection()
-                vm.paste(dest)
+                vm.transferSelection(dest, isMove)
                 movePicker = false; copyPicker = false
             }
         )
@@ -187,6 +185,7 @@ fun BrowserScreen(vm: FmViewModel) {
         topBar = {
             Column {
                 TopAppBar(
+                    expandedHeight = titleBarHeight(),
                     navigationIcon = {
                         IconButton(onClick = { vm.navigateUp() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour")
@@ -199,6 +198,7 @@ fun BrowserScreen(vm: FmViewModel) {
                                 onValueChange = { vm.searchQuery = it },
                                 placeholder = { Text("Rechercher dans ce dossier") },
                                 singleLine = true,
+                                suffix = { if (vm.selectionMode) CheckedCount(vm.selected.size) },
                                 colors = TextFieldDefaults.colors(
                                     focusedContainerColor = Color.Transparent,
                                     unfocusedContainerColor = Color.Transparent
@@ -209,7 +209,7 @@ fun BrowserScreen(vm: FmViewModel) {
                             Text("${vm.selected.size} sélectionné(s)", fontWeight = FontWeight.SemiBold)
                         } else {
                             Text(
-                                File(vm.currentPath).name.ifBlank { "Stockage" },
+                                StorageRepo.labelOf(vm.currentPath, vm.volumes),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 fontWeight = FontWeight.SemiBold
@@ -230,21 +230,7 @@ fun BrowserScreen(vm: FmViewModel) {
                                     style = MaterialTheme.typography.labelMedium,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
-                                SortField.entries.forEach { f ->
-                                    DropdownMenuItem(
-                                        text = { Text(f.label) },
-                                        leadingIcon = {
-                                            if (vm.sortField == f) Icon(Icons.Filled.Check, null)
-                                            else Spacer(Modifier.size(24.dp))
-                                        },
-                                        trailingIcon = {
-                                            if (vm.sortField == f) {
-                                                Text(if (vm.sortAscending) "↑" else "↓")
-                                            }
-                                        },
-                                        onClick = { vm.setSort(f); sortOpen = false }
-                                    )
-                                }
+                                SortMenuItems(vm) { sortOpen = false }
                                 androidx.compose.material3.HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("Dossiers en premier") },
@@ -330,10 +316,10 @@ fun BrowserScreen(vm: FmViewModel) {
             }
         },
         floatingActionButton = {
-            if (!vm.clipboard.isEmpty && !vm.selectionMode) {
+            if (vm.pasteOffered) {
                 ExtendedFloatingActionButton(
                     onClick = { vm.paste() },
-                    icon = { Icon(Icons.Filled.ContentPaste, null) },
+                    icon = { Icon(Icons.Filled.ContentPaste, "Coller ${vm.clipboard.paths.size} élément(s) ici") },
                     text = { Text("Coller (${vm.clipboard.paths.size})") }
                 )
             }
@@ -343,15 +329,35 @@ fun BrowserScreen(vm: FmViewModel) {
             Modifier
                 .fillMaxSize()
                 .padding(inner)
+                .consumeWindowInsets(inner)
+                .imePadding()
         ) {
+            // Le filtre aussi : la place gardée dans 40 résultats n'a pas de sens dans 800 fichiers.
+            val place = vm.listedKey + "|" + vm.searchQuery
+            val listState = rememberListState(vm.positions, place)
+            val gridState = rememberGridState(vm.positions, "$place|grille")
+            LaunchedEffect(vm.entries, vm.revealPath) {
+                if (vm.revealPath == null || vm.loading) return@LaunchedEffect
+                val at = vm.visibleEntries.indexOfFirst { it.path == vm.revealPath }
+                // Arrivé depuis la dernière lecture de ce dossier : la nouvelle va le montrer.
+                if (at < 0) return@LaunchedEffect
+                // Quelques voisins au-dessus : l'élément cherché se voit dans son dossier.
+                val i = (at - 2).coerceAtLeast(0)
+                if (vm.viewMode == ViewMode.LIST) listState.scrollToItem(i) else gridState.scrollToItem(i)
+                vm.revealed()
+            }
             when {
                 vm.loading -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
-                vm.visibleEntries.isEmpty() -> EmptyState(
-                    Icons.Filled.FolderOpen,
-                    "Dossier vide",
-                    if (vm.searchQuery.isNotBlank()) "Aucun résultat pour « ${vm.searchQuery} »" else ""
-                )
+                vm.visibleEntries.isEmpty() -> when {
+                    vm.folderProblem != null ->
+                        EmptyState(Icons.Filled.Lock, "Dossier inaccessible", vm.folderProblem.orEmpty())
+                    vm.searchQuery.isNotBlank() -> EmptyState(
+                        Icons.Filled.Search, "Aucun résultat", "Rien ne correspond à « ${vm.searchQuery} » dans ce dossier."
+                    )
+                    else -> EmptyState(Icons.Filled.FolderOpen, "Dossier vide")
+                }
                 vm.viewMode == ViewMode.LIST -> LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(bottom = 90.dp)
                 ) {
                     items(vm.visibleEntries, key = { it.path }) { item ->
@@ -368,12 +374,7 @@ fun BrowserScreen(vm: FmViewModel) {
                             trailing = {
                                 if (!vm.selectionMode) {
                                     IconButton(onClick = { vm.toggleFavorite(item) }) {
-                                        Icon(
-                                            Icons.Filled.Star, "Favori",
-                                            tint = if (vm.isFavorite(item.path)) Color(0xFFF5B301)
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        FavoriteIcon(vm.isFavorite(item.path))
                                     }
                                 }
                             }
@@ -381,6 +382,7 @@ fun BrowserScreen(vm: FmViewModel) {
                     }
                 }
                 else -> LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(104.dp),
                     contentPadding = PaddingValues(12.dp, 12.dp, 12.dp, 90.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -414,8 +416,8 @@ private fun Breadcrumbs(vm: FmViewModel) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .horizontalScroll(rememberPathScroll())
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             crumbs.forEachIndexed { i, (label, path) ->
@@ -433,7 +435,7 @@ private fun Breadcrumbs(vm: FmViewModel) {
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .clickable { vm.openPath(path) }
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                        .padding(horizontal = 8.dp, vertical = 14.dp)
                 )
             }
         }

@@ -62,7 +62,9 @@ class ArchiveSummary(
     /** Un mot de passe sera demandé. */
     val needsPassword: Boolean,
     /** Nombre de fichiers formant l'archive (« .7z.001 », « .7z.002 »…). */
-    val volumes: Int = 1
+    val volumes: Int = 1,
+    /** La liste n'a pas pu être lue jusqu'au bout : ce qui manquera, en français. */
+    val problem: String? = null
 )
 
 /** Résultat d'une extraction réussie. */
@@ -86,6 +88,11 @@ class ArchiveCancelled : IOException("Extraction annulée")
 
 /** L'extraction ne tient pas dans l'espace libre (marge de sécurité comprise). */
 class ArchiveNoSpace(val needed: Long, val available: Long) : IOException("Espace insuffisant")
+
+/** Le support d'arrivée refuse d'écrire [name] : l'archive n'y est pour rien. */
+class ArchiveWriteRefused(val name: String, cause: Throwable) : IOException(cause.message, cause) {
+    val full: Boolean get() = message.orEmpty().contains("No space left")
+}
 
 /** Archive lisible en théorie, mais pas par ce téléphone ou pas sous cette forme. */
 class ArchiveUnsupported(message: String) : IOException(message)
@@ -123,6 +130,9 @@ object Archives {
 
     /** Profondeur maximale d'un chemin dans une archive. */
     private const val MAX_DEPTH = 64
+
+    /** Dernière étape d'une extraction : le dossier prend son nom. */
+    const val SETTLING = "Mise en place du dossier…"
 
     /** Nombre maximal d'entrées : une archive de millions de fichiers vides épuise le système de fichiers sans peser un octet. */
     const val MAX_ENTRIES = 500_000
@@ -246,11 +256,13 @@ object Archives {
      * Le mot de passe ouvre-t-il l'archive ? Vérifié en déchiffrant le début du premier
      * fichier protégé : quelques millisecondes, au lieu de découvrir l'erreur au bout de
      * vingt minutes d'extraction.
+     *
+     * @throws ArchiveUnsupported cet appareil ne peut pas l'ouvrir, quel que soit le mot de passe.
      */
     fun checkPassword(file: File, password: CharArray): Boolean = try {
         when (detect(file)) {
             ArchiveFormat.SEVEN_Z -> open7z(file, password).use { z ->
-                var e = z.nextEntry
+                var e = try { z.nextEntry } catch (x: MemoryLimitException) { throw tooMuchMemory(x) }
                 while (e != null && (e.isDirectory || !e.hasStream())) e = z.nextEntry
                 if (e != null) z.read(ByteArray(64 * 1024))
                 true
@@ -264,6 +276,8 @@ object Archives {
             else -> true
         }
     } catch (e: Exception) {
+        // « Réglage de compression extrême » : le mot de passe n'y est pour rien.
+        if (e is ArchiveUnsupported) throw e
         false
     }
 
@@ -274,6 +288,10 @@ object Archives {
     /**
      * Extrait [archive] dans [parent], dans un dossier neuf nommé d'après l'archive — ou,
      * pour un .gz/.bz2/.xz isolé, en un fichier neuf.
+     *
+     * La sortie porte un nom en [FileOperations.PARTIAL] jusqu'à la fin : un dossier incomplet ne
+     * passe jamais pour l'archive entière, et ce qu'on efface après une interruption ne peut pas
+     * être un dossier de l'utilisateur.
      *
      * @param freeSpace place libre sur le volume de [parent] ; injectable pour les tests.
      * @param onProgress nom de l'entrée en cours, octets traités, total (0 si inconnu).
@@ -295,7 +313,8 @@ object Archives {
         onProgress: (String, Long, Long) -> Unit = { _, _, _ -> }
     ): ExtractResult {
         val format = detect(archive) ?: throw ArchiveUnsupported("Ce fichier n'est pas une archive reconnue")
-        if (!parent.isDirectory && !parent.mkdirs()) throw IOException("Dossier de destination introuvable")
+        if (!parent.isDirectory && !parent.mkdirs()) throw ArchiveUnsupported("Dossier de destination introuvable")
+        FileOperations.readOnlyReason(parent)?.let { throw ArchiveUnsupported(it) }
         val free = freeSpace(parent)
         val reserve = maxOf(MIN_RESERVE, (parent.totalSpace / 50))
         val budget = (free - reserve).coerceAtLeast(0)
@@ -306,16 +325,17 @@ object Archives {
         summary?.totalBytes?.let { if (it > budget) throw ArchiveNoSpace(it, budget) }
         summary?.files?.let { if (it > MAX_ENTRIES) throw ArchiveUnsupported("Plus de $MAX_ENTRIES fichiers dans cette archive") }
 
-        val output = FileOperations.uniqueTarget(parent, outputName(archive))
+        val output = FileOperations.uniqueTarget(parent, FileOperations.storableName(parent, outputName(archive)))
+        val work = FileOperations.partialOf(output)
         val sink = Sink(
-            root = if (format.singleFile) parent else output,
+            root = if (format.singleFile) parent else work,
             budget = budget,
             total = summary?.totalBytes ?: 0L,
             isCancelled = isCancelled,
             onProgress = onProgress
         )
-        if (!format.singleFile && !output.mkdirs()) throw IOException("Création du dossier impossible")
-        onOutputCreated(output)
+        if (!format.singleFile && !work.mkdirs()) throw ArchiveUnsupported("Création du dossier impossible à cet endroit")
+        onOutputCreated(work)
 
         try {
             when (format) {
@@ -325,26 +345,32 @@ object Archives {
                 ArchiveFormat.TAR, ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_BZ2, ArchiveFormat.TAR_XZ ->
                     extractTar(archive, format, sink)
                 ArchiveFormat.GZ, ArchiveFormat.BZ2, ArchiveFormat.XZ ->
-                    extractSingle(archive, format, output, sink)
+                    extractSingle(archive, format, work, output.name, sink)
             }
             // Attend les écritures encore en file, et relance leur éventuelle erreur.
             sink.close()
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // `Throwable` et non `Exception` : un dictionnaire de décompression trop grand donne
+            // une OutOfMemoryError, qui fermait l'application.
             // L'erreur d'origine, même survenue dans un autre fil que celui-ci ; les
             // fichiers entamés, forcément tronqués, sont retirés.
             val cause = sink.abort(e)
             // Annulation, manque de place, archive hostile : on ne laisse rien. Pour une
             // archive simplement endommagée, ce qui a été extrait en entier reste.
             val wipe = cause is ArchiveCancelled || cause is ArchiveNoSpace || cause is SecurityException ||
-                cause is ArchiveWrongPassword || cause is ArchivePasswordRequired || sink.files == 0
-            if (wipe) FileOperations.deleteRecursive(output)
+                cause is ArchiveWrongPassword || cause is ArchivePasswordRequired || sink.files == 0 ||
+                (cause as? ArchiveWriteRefused)?.full == true
+            if (wipe) FileOperations.deleteRecursive(work) else runCatching { FileOperations.settle(work, output) }
             throw cause
         }
-        if (!format.singleFile && sink.files == 0 && output.listFiles().isNullOrEmpty()) {
-            output.delete()
+        if (!format.singleFile && sink.files == 0 && work.listFiles().isNullOrEmpty()) {
+            work.delete()
             throw ArchiveUnsupported("L'archive ne contient aucun fichier")
         }
-        return ExtractResult(output, sink.files, sink.written, sink.skipped)
+        // Android met à jour sa liste de fichiers un par un pendant ce renommage : 7 s pour 5 000 fichiers
+        // sous Android 15. Sans ce message, la fenêtre paraît bloquée à 100 %.
+        if (!format.singleFile) onProgress(SETTLING, 0L, 0L)
+        return ExtractResult(FileOperations.settle(work, output), sink.files, sink.written, sink.skipped)
     }
 
     /**
@@ -357,8 +383,18 @@ object Archives {
         is ArchiveWrongPassword -> "Mot de passe incorrect"
         is ArchiveNoSpace -> "Espace insuffisant : il faut ${gigas(e.needed)}, ${gigas(e.available)} disponibles"
         is ArchiveUnsupported -> e.message ?: "Archive non prise en charge"
+        is ArchiveWriteRefused -> "Écriture de « ${e.name} » impossible : " + when {
+            e.full -> "il n'y a plus de place"
+            e.message.orEmpty().contains("too large", true) -> "ce support n'accepte pas plus de 4 Go par fichier"
+            else -> "le support d'arrivée est retiré ou refuse ce fichier (détail : ${e.message ?: e.javaClass.simpleName})"
+        }
         is SecurityException -> "Archive refusée : ${e.message}"
-        else -> "Archive endommagée ou illisible" + (e.message?.let { " ($it)" } ?: "")
+        else -> {
+            // Les bibliothèques parlent anglais. Le nom du fichier abîmé, lui, est utile.
+            val damaged = e.message?.let { Regex("crc verification failed for (.+)").find(it) }?.groupValues?.get(1)
+            if (damaged != null) "Archive endommagée : « ${damaged.substringAfterLast('/')} » est abîmé"
+            else "Archive endommagée ou illisible" + (e.message?.let { " (détail : $it)" } ?: "")
+        }
     }
 
     private fun gigas(bytes: Long): String =
@@ -391,10 +427,17 @@ object Archives {
         private val entries = AtomicInteger()
         /** Fichiers ouverts en écriture : tronqués si l'extraction s'arrête là. */
         private val inProgress: MutableSet<File> = ConcurrentHashMap.newKeySet()
-        /** Dossiers déjà créés : évite une interrogation du stockage par fichier. */
-        private val knownDirs: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        /**
+         * Dossiers déjà créés, sous le nom demandé : évite une interrogation du stockage par
+         * fichier. La valeur est le vrai dossier, « build (1) » si un fichier « BUILD » occupe la place.
+         */
+        private val knownDirs = ConcurrentHashMap<String, File>()
+        /** Où chaque chemin a été écrit : TAR seulement, voir [supersede]. */
+        private val placed = ConcurrentHashMap<String, File>()
+        private val names = HashSet<String>()
         private val pending = Semaphore(MAX_PENDING_BYTES)
         private val lastReport = AtomicLong()
+        private val acceptsForbidden by lazy { FileOperations.acceptsForbidden(root) }
         @Volatile private var failure: Exception? = null
         /** Progression par octets lus dans l'archive, quand la taille finale est inconnue. */
         @Volatile var sourceProgress: (() -> Pair<Long, Long>)? = null
@@ -413,6 +456,7 @@ object Archives {
          */
         fun fail(t: Throwable) {
             val e = when (t) {
+                is MemoryLimitException -> tooMuchMemory(t)
                 is Exception -> t
                 is OutOfMemoryError -> ArchiveUnsupported("Mémoire insuffisante pour décompresser cette archive")
                 else -> IOException(t.message ?: t.javaClass.simpleName, t)
@@ -439,7 +483,11 @@ object Archives {
          * symbolique n'y est jamais créé : le chemin écrit est donc bien celui qu'on lit.
          */
         fun resolve(rawName: String): File? {
-            val rel = safeRelativePath(rawName) ?: return null
+            var rel = safeRelativePath(rawName) ?: return null
+            // Comme [FileOperations.storableName], mais un seul essai pour toute l'archive.
+            if (rel.any { it in FileOperations.FORBIDDEN } && !acceptsForbidden) {
+                rel = rel.map { if (it in FileOperations.FORBIDDEN) '_' else it }.joinToString("")
+            }
             val target = File(root, rel)
             if (!target.absolutePath.startsWith(rootPath + File.separator)) {
                 throw SecurityException("entrée hors du dossier d'extraction : $rawName")
@@ -447,13 +495,45 @@ object Archives {
             return target
         }
 
-        private fun ensureDir(dir: File) {
-            if (dir.path in knownDirs) return
-            // mkdirs peut échouer parce qu'un autre fil vient de créer le même dossier.
-            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
-                throw IOException("Création du dossier impossible : ${dir.name}")
+        private fun ensureDir(dir: File): File {
+            if (dir.path.length <= rootPath.length) return root
+            knownDirs[dir.path]?.let { return it }
+            val real = File(ensureDir(dir.parentFile!!), dir.name)
+            // mkdir peut échouer parce qu'un autre fil vient de créer le même dossier.
+            if (real.isDirectory || real.mkdir() || real.isDirectory) {
+                knownDirs[dir.path] = real
+                return real
             }
-            knownDirs.add(dir.path)
+            // Le stockage d'Android ne distingue pas les majuscules : le fichier « BUILD » empêche le
+            // dossier « build » d'exister, et l'archive passait pour endommagée.
+            return synchronized(knownDirs) {
+                knownDirs[dir.path] ?: run {
+                    val other = if (real.exists()) FileOperations.uniqueTarget(real.parentFile!!, real.name) else real
+                    if (!other.mkdir()) throw ArchiveWriteRefused(dir.name, IOException("dossier impossible à créer"))
+                    knownDirs[dir.path] = other
+                    other
+                }
+            }
+        }
+
+        /** Une erreur d'ici vient du support d'arrivée, et non de l'archive. */
+        private inline fun <T> writing(name: String, block: () -> T): T = try {
+            block()
+        } catch (e: IOException) {
+            throw ArchiveWriteRefused(name, e)
+        }
+
+        /**
+         * TAR complété par `tar -u` ou `tar -r` : le même chemin y figure deux fois, et c'est la
+         * dernière version qui compte. À appeler avant [file].
+         */
+        fun supersede(rawName: String) {
+            val wanted = resolve(rawName)?.path ?: return
+            if (names.add(wanted)) return
+            // La version précédente attend peut-être encore son tour d'écriture.
+            while (!pending.tryAcquire(MAX_PENDING_BYTES, 200, TimeUnit.MILLISECONDS)) checkCancel()
+            pending.release(MAX_PENDING_BYTES)
+            if (placed.remove(wanted)?.delete() == true) fileCount.decrementAndGet()
         }
 
         fun directory(rawName: String) {
@@ -474,7 +554,7 @@ object Archives {
          * Une entrée et son contenu. [size] : taille annoncée par l'archive, -1 si
          * inconnue ; un petit fichier est lu d'un bloc et confié aux écrivains.
          */
-        fun file(rawName: String, input: InputStream, size: Long = -1L) {
+        fun file(rawName: String, input: InputStream, size: Long = -1L, modified: Long = 0L) {
             checkCancel(); countEntry()
             val target = resolve(rawName) ?: return
             if (pool != null && size in 0..SMALL_FILE) {
@@ -483,20 +563,54 @@ object Archives {
                 // Lire jusqu'au bout : c'est là que zip4j et le 7z vérifient la somme de
                 // contrôle. Un contenu plus long qu'annoncé est une archive incohérente.
                 if (input.read() >= 0) throw IOException("Taille annoncée inexacte : $rawName")
-                submit(target, rawName, data)
+                submit(target, rawName, data, modified)
             } else {
-                write(target, rawName, input)
+                write(target, rawName, input, modified)
             }
         }
 
         /** Un petit fichier déjà lu en mémoire (RAR). */
-        fun fileBytes(rawName: String, data: ByteArray) {
+        fun fileBytes(rawName: String, data: ByteArray, modified: Long = 0L) {
             checkCancel(); countEntry()
             val target = resolve(rawName) ?: return
-            if (pool != null) submit(target, rawName, data) else write(target, rawName, java.io.ByteArrayInputStream(data))
+            if (pool != null) submit(target, rawName, data, modified)
+            else write(target, rawName, java.io.ByteArrayInputStream(data), modified)
         }
 
-        private fun submit(target: File, displayName: String, data: ByteArray) {
+        /**
+         * Ouvre un fichier **neuf**, sous un nom libre. Le stockage d'Android ne distingue pas
+         * les majuscules : dans une archive de code, « README » et « readme » sont deux fichiers,
+         * et le second écrasait le premier — les deux comptés « extraits ».
+         */
+        private fun create(wanted: File): Pair<File, OutputStream> {
+            val dir = wanted.parentFile?.let { ensureDir(it) }
+            val base = wanted.name.substringBeforeLast('.', wanted.name)
+            val ext = wanted.name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+            var target = File(dir, wanted.name)
+            var i = 1
+            while (true) {
+                try {
+                    val out = java.nio.file.Files.newOutputStream(
+                        target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE
+                    )
+                    inProgress.add(target)
+                    if (names.isNotEmpty()) placed[wanted.path] = target
+                    return target to out
+                } catch (e: java.nio.file.FileAlreadyExistsException) {
+                    target = File(dir, "$base ($i)$ext")
+                    i++
+                } catch (e: IOException) {
+                    throw ArchiveWriteRefused(target.name, e)
+                }
+            }
+        }
+
+        /** Date d'origine, si l'archive en donne une plausible (après 1980). */
+        private fun date(file: File, modified: Long) {
+            if (modified > 315_532_800_000L) file.setLastModified(modified)
+        }
+
+        private fun submit(target: File, displayName: String, data: ByteArray, modified: Long) {
             reserve(data.size.toLong())
             val permits = data.size.coerceIn(1, MAX_PENDING_BYTES)
             // Bloque le décodeur tant que les écrivains ont trop de retard : la mémoire
@@ -509,10 +623,10 @@ object Archives {
                     try {
                         if (isCancelled()) fail(ArchiveCancelled())
                         if (failure == null) {
-                            target.parentFile?.let { ensureDir(it) }
-                            inProgress.add(target)
-                            java.io.FileOutputStream(target).use { it.write(data) }
-                            inProgress.remove(target)
+                            val (file, out) = create(target)
+                            writing(file.name) { out.use { it.write(data) } }
+                            date(file, modified)
+                            inProgress.remove(file)
                             doneBytes.addAndGet(data.size.toLong())
                             fileCount.incrementAndGet()
                             report(displayName)
@@ -537,16 +651,13 @@ object Archives {
         /** Fichier dont on reçoit le contenu par un flux de sortie (RAR). */
         fun fileOutput(rawName: String): Pair<File, OutputStream>? {
             checkCancel(); countEntry()
-            val target = resolve(rawName) ?: return null
-            target.parentFile?.let { ensureDir(it) }
-            inProgress.add(target)
-            return target to BoundedOutput(target, rawName)
+            val (file, out) = create(resolve(rawName) ?: return null)
+            return file to BoundedOutput(out, rawName)
         }
 
-        fun write(target: File, displayName: String, input: InputStream) {
-            target.parentFile?.let { ensureDir(it) }
-            inProgress.add(target)
-            BoundedOutput(target, displayName).use { out ->
+        fun write(target: File, displayName: String, input: InputStream, modified: Long = 0L) {
+            val (file, raw) = create(target)
+            BoundedOutput(raw, displayName).use { out ->
                 val buffer = ByteArray(BUFFER)
                 while (true) {
                     val n = input.read(buffer)
@@ -554,10 +665,14 @@ object Archives {
                     if (n > 0) out.write(buffer, 0, n)
                 }
             }
-            finished(target)
+            finished(file, modified)
         }
 
-        fun finished(target: File) { inProgress.remove(target); fileCount.incrementAndGet() }
+        fun finished(target: File, modified: Long = 0L) {
+            date(target, modified)
+            inProgress.remove(target)
+            fileCount.incrementAndGet()
+        }
 
         /** Au plus une mise à jour toutes les 50 ms, quel que soit le nombre de fils. */
         private fun report(displayName: String) {
@@ -582,27 +697,26 @@ object Archives {
          * les fichiers entamés sont retirés. Renvoie l'erreur d'origine — celle du fil qui
          * a échoué le premier, pas celle, secondaire, de l'arrêt des autres.
          */
-        fun abort(e: Exception): Exception {
+        fun abort(e: Throwable): Exception {
             fail(e)
             pool?.let { it.shutdown(); it.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS) }
             inProgress.forEach { it.delete() }
             inProgress.clear()
-            return failure ?: e
+            return failure ?: IOException(e.message, e)
         }
 
         /** Flux d'écriture qui compte, borne et laisse interrompre. */
-        inner class BoundedOutput(target: File, private val displayName: String) : OutputStream() {
-            private val out = java.io.FileOutputStream(target)
+        inner class BoundedOutput(private val out: OutputStream, private val displayName: String) : OutputStream() {
             override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
             override fun write(b: ByteArray, off: Int, len: Int) {
                 checkCancel()
                 reserve(len.toLong())
-                out.write(b, off, len)
+                writing(displayName) { out.write(b, off, len) }
                 doneBytes.addAndGet(len.toLong())
                 report(displayName)
             }
-            override fun flush() = out.flush()
-            override fun close() = out.close()
+            override fun flush() = writing(displayName) { out.flush() }
+            override fun close() = writing(displayName) { out.close() }
         }
     }
 
@@ -621,6 +735,11 @@ object Archives {
         if (parts.isEmpty()) return null
         if (parts.size > MAX_DEPTH) throw SecurityException("chemin trop profond : « $raw »")
         val clean = parts.map { SafeName.of(it) }
+        // Un segment qui ne contenait que des points et des caractères invisibles : ce n'est
+        // pas une maladresse, on refuse l'archive plutôt que d'ignorer l'entrée.
+        if (parts.indices.any { clean[it].isEmpty() && parts[it].filterNot { c -> c.isISOControl() }.trim().startsWith("..") }) {
+            throw SecurityException("remontée de dossier masquée dans l'archive")
+        }
         if (clean.any { it.isBlank() }) return null
         return clean.joinToString("/")
     }
@@ -709,6 +828,8 @@ object Archives {
                 encrypted = e?.contentMethods?.any { m -> m.method == SevenZMethod.AES256SHA256 } == true
             } catch (x: PasswordRequiredException) {
                 encrypted = true
+            } catch (x: MemoryLimitException) {
+                throw tooMuchMemory(x)
             }
             return ArchiveSummary(ArchiveFormat.SEVEN_Z, files, bytes, encrypted, volumes)
         }
@@ -745,8 +866,8 @@ object Archives {
                     else -> {
                         val writtenBefore = sink.written
                         try {
-                            if (entry.hasStream()) sink.file(entry.name, SevenZEntryStream(z), entry.size)
-                            else sink.file(entry.name, java.io.ByteArrayInputStream(ByteArray(0)), 0)
+                            if (entry.hasStream()) sink.file(entry.name, SevenZEntryStream(z), entry.size, date7z(entry))
+                            else sink.file(entry.name, java.io.ByteArrayInputStream(ByteArray(0)), 0, date7z(entry))
                         } catch (x: PasswordRequiredException) {
                             throw ArchivePasswordRequired()
                         } catch (x: MemoryLimitException) {
@@ -754,7 +875,7 @@ object Archives {
                         } catch (x: IOException) {
                             // Contenu chiffré et mauvais mot de passe : le premier fichier
                             // ne se décode pas. Plus loin, c'est une archive endommagée.
-                            if (x !is ArchiveCancelled && x !is ArchiveNoSpace &&
+                            if (x !is ArchiveCancelled && x !is ArchiveNoSpace && x !is ArchiveWriteRefused &&
                                 password != null && sink.files == 0 && writtenBefore == 0L
                             ) throw ArchiveWrongPassword()
                             throw x
@@ -765,6 +886,9 @@ object Archives {
             }
         }
     }
+
+    private fun date7z(e: org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry): Long =
+        if (e.hasLastModifiedDate) e.lastModifiedDate.time else 0L
 
     /**
      * 7-Zip range le mode Unix dans les 16 bits hauts des attributs quand le drapeau
@@ -797,7 +921,7 @@ object Archives {
                 e.isAntiItem -> Unit
                 e.isDirectory -> sink.directory(e.name)
                 isLink7z(e.hasWindowsAttributes, e.windowsAttributes) -> sink.skip()
-                else -> sink.file(e.name, java.io.ByteArrayInputStream(ByteArray(0)), 0)
+                else -> sink.file(e.name, java.io.ByteArrayInputStream(ByteArray(0)), 0, date7z(e))
             }
         }
     }
@@ -902,7 +1026,7 @@ object Archives {
                 when {
                     e.isAntiItem -> Unit
                     isLink7z(e.hasWindowsAttributes, e.windowsAttributes) -> sink.skip()
-                    else -> sink.file(e.name, content, e.size)
+                    else -> sink.file(e.name, content, e.size, date7z(e))
                 }
                 // Ce qui n'a pas été lu (lien ignoré, nom vide) est consommé : l'entrée
                 // suivante commence juste après dans le flux.
@@ -1001,7 +1125,10 @@ object Archives {
     private val LEGACY_CHARSETS = listOf("IBM850", "IBM437", "windows-1252")
 
     private fun openZip(file: File, password: CharArray?): net.lingala.zip4j.ZipFile {
-        val first = net.lingala.zip4j.ZipFile(file, password)
+        // UTF-8 imposé : sans page de code, zip4j lit les noms en CP437, où chaque octet a un
+        // sens. Le caractère de remplacement n'apparaissait donc jamais, le repli ci-dessous
+        // non plus : « Été.txt » fait sur un Mac sortait en « ├ët├⌐.txt ».
+        val first = net.lingala.zip4j.ZipFile(file, password).apply { charset = Charsets.UTF_8 }
         val names = runCatching { first.fileHeaders.map { it.fileName } }
             .getOrElse { first.close(); throw ArchiveUnsupported("Archive ZIP endommagée ou illisible") }
         if (names.none { it.contains('�') }) return first
@@ -1010,7 +1137,13 @@ object Archives {
             val charset = runCatching { Charset.forName(name) }.getOrNull() ?: continue
             val retry = net.lingala.zip4j.ZipFile(file, password)
             retry.charset = charset
-            if (runCatching { retry.fileHeaders.size }.isSuccess) return retry
+            val usable = runCatching {
+                // Une archive peut mélanger les deux : les entrées déclarées en UTF-8 le restent.
+                retry.fileHeaders.filter { it.isFileNameUTF8Encoded }.forEach {
+                    it.fileName = String(it.fileName.toByteArray(charset), Charsets.UTF_8)
+                }
+            }.isSuccess
+            if (usable) return retry
             retry.close()
         }
         return net.lingala.zip4j.ZipFile(file, password)
@@ -1037,7 +1170,7 @@ object Archives {
                     else -> {
                         if (h.isEncrypted && password == null) throw ArchivePasswordRequired()
                         try {
-                            zip.getInputStream(h).use { sink.file(h.fileName, it, h.uncompressedSize) }
+                            zip.getInputStream(h).use { sink.file(h.fileName, it, h.uncompressedSize, h.lastModifiedTimeEpoch) }
                         } catch (e: net.lingala.zip4j.exception.ZipException) {
                             if (e.type == net.lingala.zip4j.exception.ZipException.Type.WRONG_PASSWORD) {
                                 throw ArchiveWrongPassword()
@@ -1063,10 +1196,7 @@ object Archives {
 
     private fun openRar(file: File, password: CharArray?): com.github.junrar.Archive {
         // Un volume « .part2.rar » touché par l'utilisateur : on repart du premier.
-        val first = RAR_VOLUME.matchEntire(file.name)?.let { m ->
-            val width = m.groupValues[2].length
-            File(file.parentFile, m.groupValues[1] + ".part" + "1".padStart(width, '0') + ".rar").takeIf { it.isFile }
-        } ?: file
+        val first = firstVolume(file)
         val options = com.github.junrar.ArchiveOptions.builder().apply {
             if (password != null) password(password)
         }.build()
@@ -1080,6 +1210,44 @@ object Archives {
             if (password == null && e.message.orEmpty().contains("password", true)) throw ArchivePasswordRequired()
             throw rarError(e)
         }
+    }
+
+    /**
+     * Entrée suivante, d'un volume à l'autre. junrar ne connaît que les en-têtes du volume
+     * ouvert et ne passe au suivant que pour finir un fichier coupé en deux : parcourir
+     * `fileHeaders` n'extrayait que ce qui commence dans le premier volume, et annonçait un
+     * succès.
+     */
+    private fun nextRarEntry(rar: com.github.junrar.Archive): com.github.junrar.rarfile.FileHeader? {
+        while (true) {
+            rar.nextFileHeader()?.let { return it }
+            // Liste interrompue par un en-tête abîmé : junrar le note, sans lever d'erreur.
+            if (rar.hasBrokenHeaders()) throw IOException("une partie de la liste est illisible, des fichiers manquent")
+            val announced = rar.headers.any { b ->
+                (b is com.github.junrar.rarfile.rar5.Rar5MainHeader && b.isNextVolume) ||
+                    (b is com.github.junrar.rarfile.EndArcHeader && b.flags.toInt() and 1 != 0)
+            }
+            if (!announced && rar.mainHeader?.isMultiVolume != true) return null
+            val next = rar.volumeManager.nextVolume(rar, rar.volume) as? com.github.junrar.volume.FileVolume
+            if (next == null || !next.file.isFile) {
+                if (announced) throw ArchiveUnsupported("Il manque une partie de l'archive (fichier .partN.rar suivant)")
+                return null
+            }
+            rar.setVolume(next)
+        }
+    }
+
+    /** Premier volume d'une archive découpée (« .part1.rar », « .7z.001 »), ou le fichier lui-même. */
+    fun firstVolume(file: File): File {
+        RAR_VOLUME.matchEntire(file.name)?.let { m ->
+            val n = "1".padStart(m.groupValues[2].length, '0')
+            return File(file.parentFile, m.groupValues[1] + ".part" + n + ".rar").takeIf { it.isFile } ?: file
+        }
+        SEVEN_Z_VOLUME.matchEntire(file.name)?.let { m ->
+            val n = "1".padStart(m.groupValues[2].length, '0')
+            return File(file.parentFile, m.groupValues[1] + "." + n).takeIf { it.isFile } ?: file
+        }
+        return file
     }
 
     private fun rarError(e: Throwable): IOException = when (e) {
@@ -1101,9 +1269,24 @@ object Archives {
             return ArchiveSummary(ArchiveFormat.RAR, null, null, true)
         }
         rar.use {
-            val files = it.fileHeaders.filter { h -> !h.isDirectory }
+            // Tous les volumes : la liste, la place nécessaire et une partie manquante sont
+            // ainsi connues avant d'extraire.
+            val files = ArrayList<com.github.junrar.rarfile.FileHeader>()
+            var problem: String? = null
+            try {
+                while (true) {
+                    val h = nextRarEntry(it) ?: break
+                    if (!h.isDirectory && !h.isSplitBefore) files += h
+                }
+            } catch (e: IOException) {
+                // Ce qui précède est sain, et s'extrait : le refuser priverait de tout.
+                if (files.isEmpty()) throw e
+                problem = if (e is ArchiveUnsupported) e.message else "Archive abîmée : une partie de la liste est illisible"
+            }
             val encrypted = runCatching { it.isEncrypted }.getOrDefault(false) || files.any { h -> h.isEncrypted }
-            return ArchiveSummary(ArchiveFormat.RAR, files.size, files.sumOf { h -> h.fullUnpackSize.coerceAtLeast(0) }, encrypted)
+            return ArchiveSummary(
+                ArchiveFormat.RAR, files.size, files.sumOf { h -> h.fullUnpackSize.coerceAtLeast(0) }, encrypted, problem = problem
+            )
         }
     }
 
@@ -1134,8 +1317,16 @@ object Archives {
 
     private fun extractRar(file: File, password: CharArray?, sink: Sink) {
         openRar(file, password).use { rar ->
-            for (h in rar.fileHeaders) {
+            var first = true
+            while (true) {
+                val h = nextRarEntry(rar) ?: break
                 sink.checkCancel()
+                if (h.isSplitBefore) {
+                    // Suite d'un fichier commencé dans un volume précédent, déjà traité ou ignoré.
+                    if (first) throw ArchiveUnsupported("Il manque le premier volume de l'archive (.part1.rar)")
+                    continue
+                }
+                first = false
                 val name = h.fileName
                 when {
                     h.isDirectory -> sink.directory(name)
@@ -1148,17 +1339,17 @@ object Archives {
                                 // Petit fichier : décompressé en mémoire, écrit en parallèle.
                                 val bytes = CappedBytes(size.toInt())
                                 rar.extractFile(h, bytes)
-                                sink.fileBytes(name, bytes.toByteArray())
+                                sink.fileBytes(name, bytes.toByteArray(), h.mTime?.time ?: 0L)
                             } else {
                                 val (target, out) = sink.fileOutput(name) ?: continue
                                 out.use { rar.extractFile(h, it) }
-                                sink.finished(target)
+                                sink.finished(target, h.mTime?.time ?: 0L)
                             }
                         } catch (e: Exception) {
                             // junrar enveloppe les erreurs de notre flux : on retrouve la vraie.
                             val ours = generateSequence(e as Throwable) { it.cause }
                                 .firstOrNull {
-                                    it is ArchiveCancelled || it is ArchiveNoSpace ||
+                                    it is ArchiveCancelled || it is ArchiveNoSpace || it is ArchiveWriteRefused ||
                                         it is SecurityException || it is ArchiveUnsupported
                                 }
                             if (ours != null) throw ours
@@ -1189,7 +1380,8 @@ object Archives {
     private fun decompress(input: InputStream, format: ArchiveFormat): InputStream = when (format) {
         ArchiveFormat.GZ, ArchiveFormat.TAR_GZ -> GzipCompressorInputStream(input, true)
         ArchiveFormat.BZ2, ArchiveFormat.TAR_BZ2 -> BZip2CompressorInputStream(input, true)
-        ArchiveFormat.XZ, ArchiveFormat.TAR_XZ -> XZCompressorInputStream(input, true)
+        // Dictionnaire borné : un .xz peut en réclamer 1,5 Gio d'un coup.
+        ArchiveFormat.XZ, ArchiveFormat.TAR_XZ -> XZCompressorInputStream(input, true, memoryLimitKb())
         else -> input
     }
 
@@ -1223,7 +1415,12 @@ object Archives {
                     sink.checkCancel()
                     when {
                         e.isDirectory -> sink.directory(e.name)
-                        e.isFile && !e.isLink && !e.isSymbolicLink -> sink.file(e.name, tar, e.size)
+                        // `realSize` et non `size` : un fichier « à trous » (disque virtuel, base de
+                        // données) occupe moins de place dans l'archive qu'une fois extrait.
+                        e.isFile && !e.isLink && !e.isSymbolicLink && !e.isFIFO && !e.isCharacterDevice && !e.isBlockDevice -> {
+                            sink.supersede(e.name)
+                            sink.file(e.name, tar, e.realSize, e.lastModifiedDate?.time ?: 0L)
+                        }
                         // Liens et fichiers spéciaux (périphériques, tubes) : jamais créés.
                         else -> sink.skip()
                     }
@@ -1233,11 +1430,11 @@ object Archives {
         }
     }
 
-    private fun extractSingle(file: File, format: ArchiveFormat, output: File, sink: Sink) {
+    private fun extractSingle(file: File, format: ArchiveFormat, output: File, displayName: String, sink: Sink) {
         val counting = CountingInput(BufferedInputStream(FileInputStream(file), BUFFER))
         val size = file.length()
         sink.sourceProgress = { counting.count to size }
-        counting.use { decompress(it, format).use { stream -> sink.write(output, output.name, stream); sink.checkCancel() } }
+        counting.use { decompress(it, format).use { stream -> sink.write(output, displayName, stream); sink.checkCancel() } }
     }
 
     private fun readFully(input: InputStream, buffer: ByteArray): Int {

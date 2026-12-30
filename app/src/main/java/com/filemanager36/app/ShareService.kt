@@ -8,8 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.IBinder
+import com.filemanager36.app.data.ShareRepository
 import com.filemanager36.app.data.ShareState
 
 /**
@@ -38,7 +38,8 @@ class ShareService : Service() {
         // stopSelf() sans être passé en premier plan — ce qui arrive quand
         // l'utilisateur coupe le partage dans les millisecondes qui suivent — Android
         // tue le processus avec ForegroundServiceDidNotStartInTimeException.
-        runCatching { startForeground(NOTIF_ID, buildNotification(share?.url())) }
+        runCatching { startForeground(NOTIF_ID, buildNotification(this, share)) }
+        running = true
 
         if (intent?.action == ACTION_STOP) {
             share?.stop()
@@ -46,7 +47,7 @@ class ShareService : Service() {
             return START_NOT_STICKY
         }
 
-        if (share == null || share.state != ShareState.RUNNING) {
+        if (share == null || (share.state != ShareState.RUNNING && !share.suspended)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -58,6 +59,7 @@ class ShareService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         releaseWifiLock()
         super.onDestroy()
     }
@@ -74,11 +76,10 @@ class ShareService : Service() {
         if (wifiLock != null) return
         runCatching {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            // HIGH_PERF agit aussi écran éteint, jusqu'à Android 13. LOW_LATENCY, qui le remplace
+            // d'office ensuite, n'agit qu'écran allumé.
             @Suppress("DEPRECATION")
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            wifiLock = wm.createWifiLock(mode, "36fm:share").apply {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "36fm:share").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -90,65 +91,62 @@ class ShareService : Service() {
         wifiLock = null
     }
 
-    private fun buildNotification(url: String?): Notification {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL, "Partage réseau", NotificationManager.IMPORTANCE_LOW
-            ).apply { description = "Indique que le partage réseau est actif" }
-            nm.createNotificationChannel(channel)
-        }
-
-        val open = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val stop = PendingIntent.getService(
-            this, 1,
-            Intent(this, ShareService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-            Notification.Builder(this, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(this)
-
-        return builder
-            .setContentTitle("Partage réseau actif")
-            .setContentText(url ?: "En attente du réseau")
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setOngoing(true)
-            .setContentIntent(open)
-            .addAction(
-                // Icône réelle : un null est toléré par les versions récentes, mais
-                // fait planter notify() sur certaines surcouches d'Android 8 à 9.
-                Notification.Action.Builder(
-                    android.graphics.drawable.Icon.createWithResource(
-                        this, android.R.drawable.ic_menu_close_clear_cancel
-                    ),
-                    "Arrêter", stop
-                ).build()
-            )
-            .build()
-    }
-
     companion object {
         private const val CHANNEL = "share"
         private const val NOTIF_ID = 3601
         const val ACTION_STOP = "com.filemanager36.app.STOP_SHARE"
 
-        fun start(context: Context) {
-            val intent = Intent(context, ShareService::class.java)
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                    context.startForegroundService(intent)
-                else context.startService(intent)
-            }
+        @Volatile private var running = false
+
+        private fun buildNotification(context: Context, share: ShareRepository?): Notification {
+            val channel = NotificationChannel(
+                CHANNEL, "Partage réseau", NotificationManager.IMPORTANCE_LOW
+            ).apply { description = "Indique que le partage réseau est actif" }
+            manager(context).createNotificationChannel(channel)
+
+            val open = PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_IMMUTABLE
+            )
+            val stop = PendingIntent.getService(
+                context, 1,
+                Intent(context, ShareService::class.java).setAction(ACTION_STOP),
+                PendingIntent.FLAG_IMMUTABLE
+            )
+            val paused = share?.suspended == true
+            return Notification.Builder(context, CHANNEL)
+                .setContentTitle(if (paused) "Partage réseau en pause" else "Partage réseau actif")
+                .setContentText(share?.url() ?: "En attente du réseau")
+                .setSmallIcon(android.R.drawable.stat_sys_upload)
+                .setOngoing(true)
+                .setContentIntent(open)
+                .addAction(
+                    // Icône réelle : un null est toléré par les versions récentes, mais
+                    // fait planter notify() sur certaines surcouches d'Android 8 à 9.
+                    Notification.Action.Builder(
+                        android.graphics.drawable.Icon.createWithResource(
+                            context, android.R.drawable.ic_menu_close_clear_cancel
+                        ),
+                        "Arrêter", stop
+                    ).build()
+                )
+                .build()
         }
 
-        /** Réémet la notification, par exemple après un changement d'adresse IP. */
-        fun refresh(context: Context) = start(context)
+        private fun manager(context: Context) =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        fun start(context: Context) {
+            runCatching { context.startForegroundService(Intent(context, ShareService::class.java)) }
+        }
+
+        /** Met la notification à jour, après un changement d'adresse ou une perte de réseau. */
+        fun refresh(context: Context, share: ShareRepository) {
+            if (!running || (share.state != ShareState.RUNNING && !share.suspended)) return
+            runCatching { manager(context).notify(NOTIF_ID, buildNotification(context, share)) }
+        }
 
         fun stop(context: Context) {
             runCatching { context.stopService(Intent(context, ShareService::class.java)) }

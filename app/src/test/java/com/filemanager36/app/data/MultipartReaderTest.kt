@@ -73,9 +73,11 @@ class MultipartReaderTest {
         worker.start()
         // Échantillonnage : le flux avance-t-il, ou est-il vraiment figé ?
         val jalons = StringBuilder()
-        repeat(10) {
-            Thread.sleep(700)
-            if (!worker.isAlive) return@repeat
+        for (it in 0 until 10) {
+            // `join` rend la main dès que c'est fini : attendre 10 fois 700 ms à chaque essai
+            // prenait 56 secondes sur une minute de tests.
+            worker.join(700)
+            if (!worker.isAlive) break
             jalons.append("    t=").append((it + 1) * 700).append(" ms : ")
                 .append(out.size()).append(" octets reçus\n")
         }

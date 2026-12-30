@@ -44,14 +44,15 @@ rien installer dessus.
 3. Au premier lancement, accordez « Accès à tous les fichiers » : c'est ce qui permet de
    parcourir et de modifier le stockage.
 4. Pour mettre à jour, installez la nouvelle version par-dessus : favoris, réglages et coffre-fort
-   sont conservés.
+   sont conservés. **Sous Android 8, redémarrez le téléphone juste avant de passer à la 2.7.0** :
+   un défaut d'Android peut sinon vider le coffre pendant l'installation.
 
 > ⚠️ Le coffre-fort vit dans l'espace privé de l'application : **désinstaller le détruit**.
 > Restaurez son contenu vers le stockage avant toute désinstallation.
 
 ## Fiche technique
 
-- **Version** : 2.6.2 (versionCode 24)
+- **Version** : 2.7.0 (versionCode 25)
 - **Package** : `com.filemanager36.app`
 - **minSdk** 26 (Android 8.0) · **targetSdk / compileSdk** 35
 - **AGP** 8.7.2 · **Kotlin** 2.0.21 · **Gradle** 8.14.3 · **JDK 17 à 21**
@@ -226,9 +227,10 @@ sa ligne. Plusieurs : ils passent dans la barre du haut, avec le nombre d'élém
 — « ✎ Renommer (3) », « 🗑 Supprimer (3) ». Renommer une sélection enchaîne les invites,
 une par élément, et « Annuler » arrête la série. La suppression est **définitive** : il
 n'y a pas de corbeille, un dossier part avec tout son contenu, et le navigateur demande
-confirmation. Un réglage séparé de l'autorisation de dépôt — *Autoriser le renommage et
-la suppression* — permet de fermer ce pouvoir : le téléphone refuse alors la requête, et
-les boutons disparaissent de la page au listage suivant.
+confirmation. Un réglage séparé de l'autorisation de dépôt — *Autoriser à renommer,
+remplacer et supprimer* — permet de fermer ce pouvoir : le téléphone refuse alors la requête,
+les boutons disparaissent de la page au listage suivant, et un fichier déposé sous un nom
+déjà pris est gardé à côté de l'ancien.
 
 **Vers un autre téléphone Android.**
 Les deux appareils activent le partage ; ils se découvrent en diffusion UDP sur le
@@ -249,13 +251,14 @@ demande plus de précautions que le reste de l'application :
 | **Contrôle d'origine** (`Sec-Fetch-Site`, `Origin`, `Referer`), cookie `SameSite=Strict; HttpOnly`, session expirant en 24 h | un site web consulté pendant le partage ne peut pas agir sur le téléphone |
 | **Aperçu limité aux images, vidéos, audio, PDF et texte brut** ; `nosniff` partout ; page sous `Content-Security-Policy` | un `.html` ou un `.svg` présent sur le téléphone ne peut pas s'exécuter dans l'origine du serveur et aspirer le stockage |
 | Volumes partagés cloisonnés (chemins canoniques) ; la racine « / » du système en est exclue | `?path=../..` ne sort ni du dossier choisi ni des volumes listés |
-| Renommage et suppression **fermés par défaut**, sous un réglage distinct du dépôt ; en-tête maison exigé sur ces deux seules routes | la page ne peut rien détruire tant que l'utilisateur ne l'a pas décidé, et aucun site tiers ne peut fabriquer la requête |
+| Renommer, déplacer, **remplacer** et supprimer sous un réglage distinct du dépôt, **ouvert par défaut depuis la 2.3.1** ; en-tête maison exigé sur ces seules routes | c'est le téléphone qui décide, quoi qu'affiche la page, et aucun site tiers ne peut fabriquer la requête |
 | Envoi entre appareils borné par la proposition acceptée | nom, nombre et volume annoncés sont vérifiés à la réception |
-| 24 connexions, 8 par machine, délai de 20 s | un voisin ne peut pas saturer le serveur |
+| 24 connexions, 8 par machine, 20 s **en tout** pour envoyer une demande | une machine ne peut pas occuper le serveur en envoyant ses demandes au compte-gouttes |
 | Service de premier plan avec notification et bouton « Arrêter » | un partage actif reste visible |
 
-Le partage s'arrête si l'application est balayée hors des tâches récentes, et se
-rebranche tout seul quand l'adresse IP change ou que le Wi-Fi revient.
+Le partage s'arrête si l'application est balayée hors des tâches récentes. Il se rebranche
+tout seul si l'adresse IP change ou si le Wi-Fi revient, mais seulement sur le même réseau et
+dans les dix minutes : au-delà, il s'éteint pour de bon.
 
 > Le trafic circule **en clair** sur le réseau local : c'est du HTTP, pas du HTTPS. Un
 > certificat auto-signé imposerait un avertissement de sécurité à chaque connexion, ce
@@ -313,7 +316,7 @@ volume. En résumé, avec l'autorisation « Accès à tous les fichiers » accor
 | Zone | Accès |
 |---|---|
 | Stockage interne partagé | lecture + écriture |
-| Carte SD, clé USB / OTG | lecture + écriture |
+| Carte SD, clé USB / OTG | lecture + écriture ; lecture seule sur Android 8 à 10 |
 | Racine du système `/` (visible comme volume) | lecture seule |
 | `Android/data`, `Android/obb` | **bloqués par Android 11+**, pour toutes les applications |
 | Données privées des autres applications (`/data/data`) | **impossible sans root** |
@@ -328,17 +331,19 @@ non rootée ne peut les franchir depuis Android 11.
 - Android 8–10 : `READ/WRITE_EXTERNAL_STORAGE` + `requestLegacyExternalStorage`.
 - `INTERNET` / `ACCESS_WIFI_STATE` pour les lecteurs réseau, `USE_BIOMETRIC` pour le coffre.
 - `REQUEST_INSTALL_PACKAGES` pour installer un `.apk` depuis l'application.
-- `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK`,
-  `POST_NOTIFICATIONS`, `CHANGE_WIFI_MULTICAST_STATE` pour le partage réseau.
-  (Sur Google Play, cette autorisation est « restreinte » : une publication exigerait
-  le formulaire de déclaration correspondant. Sans effet pour un APK de test.)
+- `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` (copies et extractions longues),
+  `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `WAKE_LOCK`, `POST_NOTIFICATIONS` et
+  `CHANGE_WIFI_MULTICAST_STATE` (partage réseau).
+
+Sur Google Play, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES` et le type
+`specialUse` demanderaient chacun une déclaration. Sans effet pour un APK installé à la main.
 
 ## Compilation
 
 ```bash
 ./gradlew assembleDebug        # APK de débogage  (~23,6 Mo)
 ./gradlew assembleRelease      # APK à installer  (~16,7 Mo)
-./gradlew testDebugUnitTest    # tests JVM du lecteur multipart
+./gradlew testDebugUnitTest    # essais automatiques, sans téléphone
 ```
 
 Les deux APK sont signés avec la clé du projet (ci-dessous) : ils s'installent tels
@@ -393,13 +398,13 @@ keyPassword=…
 
 ```
 app/src/main/java/com/filemanager36/app/
-├─ MainActivity.kt          hôte Compose, snackbar, superposition de progression
+├─ MainActivity.kt          hôte Compose, messages, fenêtre de progression
 ├─ FmApplication.kt
 ├─ data/
 │  ├─ Models.kt             FileItem, volumes, favoris, serveurs, entrées du coffre
 │  ├─ Prefs.kt              réglages + favoris + serveurs + matériel cryptographique
 │  ├─ StorageRepo.kt        volumes, listage trié, fil d'Ariane
-│  ├─ FileOperations.kt     copier/déplacer/supprimer/renommer/ZIP/infos
+│  ├─ FileOperations.kt     supprimer/renommer/ZIP/noms de fichiers
 │  ├─ Archives.kt           détection, inventaire et extraction ZIP/7z/RAR/TAR/GZ/BZ2/XZ
 │  ├─ SevenZPlan.kt         blocs d'un 7z, pour les décoder en parallèle
 │  ├─ TreeDeleter.kt        suppression d'arborescences en parallèle
@@ -408,6 +413,7 @@ app/src/main/java/com/filemanager36/app/
 │  ├─ FileDetailsReader.kt  fiche « Informations » par type de fichier
 │  ├─ VaultCrypto.kt        PBKDF2, AES-GCM, AES-CBC, HMAC, clé Keystore biométrique
 │  ├─ VaultRepository.kt    index chiffré, import/export du coffre
+│  ├─ CacheMarkers.kt       Android 8 : le coffre n'est jamais pris pour le cache
 │  ├─ SmbRepository.kt      SMB/CIFS
 │  ├─ CloudRepository.kt    SAF / DocumentsContract
 │  ├─ MediaRepository.kt    catégories transversales
@@ -416,6 +422,7 @@ app/src/main/java/com/filemanager36/app/
 │  └─ ShareRepository.kt    découverte UDP, propositions, transferts
 ├─ ui/
 │  ├─ FmViewModel.kt        état global et actions
+│  ├─ Operation.kt          opération en cours : elle survit à la fermeture de l'écran
 │  ├─ theme/                Material 3 clair/sombre + couleurs dynamiques
 │  ├─ components/           vignettes, lignes, dialogues, sélecteur de dossier
 │  └─ screens/              Accueil · Navigateur · Coffre-fort · Lecteur réseau ·
@@ -424,10 +431,12 @@ app/src/main/java/com/filemanager36/app/
 │                           autorisations, biométrie, QR code,
 │                           SafeName (noms venus du réseau),
 │                           SecretStore (chiffrement Keystore des mots de passe)
+├─ OperationService.kt      service de premier plan des copies et extractions longues
 └─ ShareService.kt          service de premier plan du partage réseau
 
 app/src/main/assets/share/index.html   page servie au navigateur du PC
-app/src/test/…/MultipartReaderTest.kt  tests JVM du lecteur multipart
+app/src/test/                          essais automatiques, sans téléphone
+app/src/androidTest/                   essais sur émulateur : coffre, partage, navigation, images…
 ```
 
 ## Licence
@@ -435,6 +444,41 @@ app/src/test/…/MultipartReaderTest.kt  tests JVM du lecteur multipart
 **Logiciel propriétaire, tous droits réservés** : voir [LICENSE](LICENSE). L'utilisation personnelle et
 gratuite des versions publiées est autorisée ; modifier, redistribuer ou vendre l'application ou son code
 demande l'accord écrit de l'auteur. Les composants tiers gardent leurs licences : [NOTICE.md](NOTICE.md).
+
+## Nouveautés de la 2.7.0
+
+Une version de fiabilité, issue d'une relecture complète du code et d'essais sur Android 8
+et Android 15.
+
+- **Aucun fichier perdu** : un déplacement n'efface que ce qui a été copié en entier et n'a
+  pas changé entre-temps. Une erreur sur un fichier n'arrête plus les autres, et le bilan
+  dit lesquels ont échoué. Un gros fichier porte un nom provisoire jusqu'à sa dernière
+  donnée : une coupure ne laisse plus de fichier tronqué qui a l'air entier.
+- **Démarrage** : l'application ne se ferme plus au hasard à l'ouverture.
+- **Opérations longues** : quitter l'application ne les fait plus oublier. On retrouve en
+  revenant l'avancement, « Annuler » et le bilan.
+- **Coffre-fort** : changement de code, verrouillage après une minute hors de
+  l'application, contenu absent des captures d'écran, ajout et restauration annulables,
+  avertissement avant désinstallation. Sur Android 8, l'empreinte fonctionne, et une mise à jour
+  ou un manque de place ne peut plus vider le coffre.
+- **Partage réseau** : remplacer un fichier demande la même autorisation que supprimer ; un
+  dépôt coupé laisse l'ancienne version intacte et la date du fichier est conservée ; un
+  téléchargement interrompu reprend ; jusqu'à 1 000 fichiers d'un téléphone à l'autre,
+  écran éteint. En pause faute de Wi-Fi, le partage ne reprend que sur le même réseau et
+  dans les dix minutes.
+- **Page web** : un envoi coupé par le Wi-Fi repart tout seul et garde son nom ; un fichier
+  modifié n'est plus pris pour un doublon quand sa taille n'a pas changé ; tout se fait au
+  clavier ; les noms se lisent en entier sur un petit écran.
+- **Lecteurs réseau et cloud** : rien n'est écrasé, un fichier coupé n'est jamais laissé
+  sous son nom, le bilan des échecs est exact, l'annulation fonctionne.
+- **Archives** : accents, noms refusés par Android, RAR en plusieurs parties, dates
+  conservées ; un fichier endommagé est signalé et les autres sont extraits.
+- **Navigation** : chaque liste reprend où on l'avait laissée, un dossier disparu ou fermé
+  par Android est annoncé, « Supprimer » nomme ce qui va l'être.
+- **Visionneuse** : photos droites quel que soit le sens de l'appareil, loupe qui suit le
+  doigt, longues captures d'écran lisibles.
+- **Confort** : messages jamais cachés par le clavier ou les boutons du téléphone, grande
+  police, téléphone couché, lecteurs d'écran.
 
 ## Nouveautés de la 2.6.2
 

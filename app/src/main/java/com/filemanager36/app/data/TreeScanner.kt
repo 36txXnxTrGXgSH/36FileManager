@@ -2,6 +2,7 @@ package com.filemanager36.app.data
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -48,8 +49,8 @@ object TreeScanner {
 
     /**
      * Parcourt [roots] et tout leur contenu. Un dossier est toujours visité avant son contenu.
-     * @return pour chaque racine, le nombre de dossiers illisibles (droits, dossier disparu
-     *   en route) — leur contenu n'a pas été vu.
+     * @return pour chaque racine, le nombre d'éléments illisibles (droits, dossier disparu
+     *   en route, secteur abîmé) — ni eux ni leur contenu n'ont été vus.
      */
     fun walk(roots: List<File>, isCancelled: () -> Boolean = { false }, visitor: Visitor): IntArray {
         val unreadable = Array(roots.size) { AtomicInteger() }
@@ -82,13 +83,21 @@ object TreeScanner {
         isCancelled: () -> Boolean,
         unreadable: AtomicInteger
     ) {
-        if (isCancelled() || depth >= MAX_DEPTH) return
+        if (isCancelled()) return
+        if (depth >= MAX_DEPTH) { unreadable.incrementAndGet(); return }
         val subdirs = ArrayList<ForkJoinTask<*>>()
         try {
+            var empty = true
             Files.newDirectoryStream(dir).use { stream ->
                 for (child in stream) {
+                    empty = false
                     if (isCancelled()) break
-                    val attrs = attributes(child) ?: continue
+                    val attrs = attributes(child)
+                    if (attrs == null) {
+                        // Disparu entre-temps : rien à signaler. Présent mais illisible : si.
+                        if (!Files.notExists(child, LinkOption.NOFOLLOW_LINKS)) unreadable.incrementAndGet()
+                        continue
+                    }
                     visitor.visit(root, child, depth + 1, attrs)
                     if (attrs.isDirectory) {
                         subdirs += ForkJoinTask.adapt {
@@ -97,7 +106,12 @@ object TreeScanner {
                     }
                 }
             }
+            if (empty && FileOperations.closedByAndroid(dir.toFile())) unreadable.incrementAndGet()
         } catch (e: IOException) {
+            unreadable.incrementAndGet()
+        } catch (e: DirectoryIteratorException) {
+            // Carte retirée au milieu d'un dossier : l'erreur arrive sous cette forme, qui n'est
+            // pas une IOException. Non attrapée, elle fermait l'application.
             unreadable.incrementAndGet()
         } catch (e: SecurityException) {
             unreadable.incrementAndGet()

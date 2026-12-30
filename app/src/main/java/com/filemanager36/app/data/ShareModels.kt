@@ -15,12 +15,11 @@ data class ShareConfig(
     /** L'ordinateur peut-il déposer des fichiers sur le téléphone ? */
     val allowUpload: Boolean = true,
     /**
-     * L'ordinateur peut-il **renommer et supprimer** ?
+     * L'ordinateur peut-il **renommer, remplacer et supprimer** ?
      *
      * Réglage distinct de [allowUpload], parce que le pouvoir accordé n'est pas du même
-     * ordre : un dépôt ajoute un fichier — jamais il n'en écrase un,
-     * `FileOperations.uniqueTarget` s'en charge — alors qu'une suppression est
-     * irréversible et qu'il n'y a pas de corbeille.
+     * ordre : sans lui, un dépôt ajoute un fichier et n'en écrase jamais un, alors qu'une
+     * suppression ou un remplacement est irréversible : il n'y a pas de corbeille.
      *
      * **Ouvert par défaut depuis la 2.3.1.** Il était fermé en 2.2.0, par prudence : la
      * conséquence, non anticipée, est que la fonction demandée n'apparaissait nulle part
@@ -57,6 +56,10 @@ data class ShareConfig(
         const val DEFAULT_PORT = 8036
         /** Port de découverte des autres appareils Android, en diffusion UDP. */
         const val DISCOVERY_PORT = 8037
+
+        /** Au plus par envoi entre deux appareils : vérifié par l'expéditeur, puis par le destinataire. */
+        const val MAX_OFFER_FILES = 1000
+        const val MAX_OFFER_BYTES = 64L * 1024 * 1024 * 1024
     }
 }
 
@@ -64,18 +67,12 @@ data class ShareConfig(
 enum class ShareState { STOPPED, STARTING, RUNNING, ERROR }
 
 /** Un autre appareil Android découvert sur le réseau local. */
-data class SharePeer(
-    val id: String,
-    val name: String,
-    val address: String,
-    val port: Int,
-    val lastSeen: Long
-)
+data class SharePeer(val name: String, val address: String, val port: Int)
 
 /** Sens d'un transfert, du point de vue de cet appareil. */
 enum class TransferDirection { INCOMING, OUTGOING }
 
-enum class TransferState { PENDING, RUNNING, DONE, FAILED, REFUSED }
+enum class TransferState { PENDING, RUNNING, DONE, FAILED }
 
 /** Une ligne du journal des transferts. */
 data class ShareTransfer(
@@ -120,8 +117,6 @@ data class ShareOffer(
     @Volatile var lastActivity: Long = createdAt
         private set
 
-    val receivedCount: Int get() = count.get()
-    val receivedBytes: Long get() = bytes.get()
     val isComplete: Boolean get() = count.get() >= fileNames.size
 
     /** Réserve la place d'un fichier. @return false si le quota est dépassé. */
@@ -146,4 +141,4 @@ data class ShareOffer(
     fun touch() { lastActivity = System.currentTimeMillis() }
 }
 
-enum class OfferAnswer { PENDING, ACCEPTED, REFUSED, EXPIRED }
+enum class OfferAnswer { PENDING, ACCEPTED, REFUSED }

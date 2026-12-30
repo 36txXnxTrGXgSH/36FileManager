@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +23,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderCopy
@@ -33,7 +34,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -63,17 +63,23 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.filemanager36.app.data.SortField
 import com.filemanager36.app.data.ViewMode
 import com.filemanager36.app.ui.FmViewModel
+import com.filemanager36.app.ui.components.CheckedCount
 import com.filemanager36.app.ui.components.ConfirmDialog
 import com.filemanager36.app.ui.components.EmptyState
+import com.filemanager36.app.ui.components.FavoriteIcon
 import com.filemanager36.app.ui.components.FileGridCell
 import com.filemanager36.app.ui.components.FilePreviewIcon
 import com.filemanager36.app.ui.components.FileRow
 import com.filemanager36.app.ui.components.FolderPickerDialog
 import com.filemanager36.app.ui.components.SelectionActionItems
+import com.filemanager36.app.ui.components.SortMenuItems
 import com.filemanager36.app.ui.components.TextInputDialog
+import com.filemanager36.app.ui.components.describeSelection
+import com.filemanager36.app.ui.components.titleBarHeight
+import com.filemanager36.app.ui.rememberGridState
+import com.filemanager36.app.ui.rememberListState
 import com.filemanager36.app.util.FileKinds
 import com.filemanager36.app.util.Formatters
 import java.io.File
@@ -115,6 +121,7 @@ fun CategoryScreen(vm: FmViewModel) {
                 title = "Renommer",
                 label = "Nouveau nom",
                 initial = File(target).name,
+                keepExtension = !File(target).isDirectory,
                 onDismiss = { renameDialog = false },
                 onConfirm = { vm.rename(target, it); renameDialog = false }
             )
@@ -125,7 +132,8 @@ fun CategoryScreen(vm: FmViewModel) {
     if (deleteDialog) {
         ConfirmDialog(
             title = "Supprimer",
-            message = "Supprimer définitivement ${vm.selected.size} fichier(s) ?",
+            message = "Supprimer définitivement ${vm.selected.size} fichier(s) ?\n" +
+                describeSelection(vm.selected, vm.categoryEntries),
             confirmLabel = "Supprimer",
             destructive = true,
             onDismiss = { deleteDialog = false },
@@ -141,8 +149,7 @@ fun CategoryScreen(vm: FmViewModel) {
             startPath = null,
             onDismiss = { movePicker = false; copyPicker = false },
             onPick = { dest ->
-                if (isMove) vm.cutSelection() else vm.copySelection()
-                vm.paste(dest)
+                vm.transferSelection(dest, isMove)
                 movePicker = false; copyPicker = false
             }
         )
@@ -164,6 +171,7 @@ fun CategoryScreen(vm: FmViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
+                expandedHeight = titleBarHeight(),
                 navigationIcon = {
                     IconButton(onClick = {
                         when {
@@ -180,6 +188,7 @@ fun CategoryScreen(vm: FmViewModel) {
                             onValueChange = { vm.searchQuery = it },
                             placeholder = { Text("Rechercher") },
                             singleLine = true,
+                            suffix = { if (vm.selectionMode) CheckedCount(vm.selected.size) },
                             colors = TextFieldDefaults.colors(
                                 focusedContainerColor = Color.Transparent,
                                 unfocusedContainerColor = Color.Transparent
@@ -225,19 +234,7 @@ fun CategoryScreen(vm: FmViewModel) {
                     Box {
                         IconButton(onClick = { sortOpen = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Trier") }
                         DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
-                            SortField.entries.forEach { f ->
-                                DropdownMenuItem(
-                                    text = { Text(f.label) },
-                                    leadingIcon = {
-                                        if (vm.sortField == f) Icon(Icons.Filled.Check, null)
-                                        else Spacer(Modifier.size(24.dp))
-                                    },
-                                    trailingIcon = {
-                                        if (vm.sortField == f) Text(if (vm.sortAscending) "↑" else "↓")
-                                    },
-                                    onClick = { vm.setSort(f); sortOpen = false }
-                                )
-                            }
+                            SortMenuItems(vm) { sortOpen = false }
                         }
                     }
 
@@ -315,11 +312,17 @@ fun CategoryScreen(vm: FmViewModel) {
             Modifier
                 .fillMaxSize()
                 .padding(inner)
+                .consumeWindowInsets(inner)
+                .imePadding()
         ) {
-            val entries = vm.categoryEntries
+            // En mode « par dossier », inutile de trier des dizaines de milliers de fichiers.
+            val entries = if (showFolders) emptyList() else vm.categoryEntries
             val folders = if (showFolders) vm.categoryFolders else emptyList()
+            val place = "cat|${vm.categoryInUse}|${vm.categoryFolder}|$showFolders|${vm.sortField}|${vm.sortAscending}|${vm.searchQuery}"
+            val listState = rememberListState(vm.positions, place)
+            val gridState = rememberGridState(vm.positions, "$place|grille")
             when {
-                vm.categoriesLoading && entries.isEmpty() -> Column(
+                vm.categoriesLoading && (if (showFolders) folders.isEmpty() else entries.isEmpty()) -> Column(
                     Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
@@ -345,7 +348,7 @@ fun CategoryScreen(vm: FmViewModel) {
                             "Aucun fichier de cette catégorie n'a été trouvé sur l'appareil."
                         )
                     } else {
-                        LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                        LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
                             items(folders, key = { it.path }) { folder ->
                                 Row(
                                     Modifier
@@ -382,7 +385,7 @@ fun CategoryScreen(vm: FmViewModel) {
                                         Text(
                                             folder.path,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -401,6 +404,7 @@ fun CategoryScreen(vm: FmViewModel) {
                             when (category?.name) {
                                 "IMAGES" -> "a.jpg"
                                 "VIDEOS" -> "a.mp4"
+                                "MUSIC" -> "a.mp3"
                                 else -> "a.pdf"
                             },
                             false
@@ -412,6 +416,7 @@ fun CategoryScreen(vm: FmViewModel) {
                 )
 
                 vm.viewMode == ViewMode.LIST -> LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
                     items(entries, key = { it.path }) { item ->
@@ -428,12 +433,7 @@ fun CategoryScreen(vm: FmViewModel) {
                             trailing = {
                                 if (!vm.selectionMode) {
                                     IconButton(onClick = { vm.toggleFavorite(item) }) {
-                                        Icon(
-                                            Icons.Filled.Star, "Favori",
-                                            tint = if (vm.isFavorite(item.path)) Color(0xFFF5B301)
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        FavoriteIcon(vm.isFavorite(item.path))
                                     }
                                 }
                             }
@@ -442,6 +442,7 @@ fun CategoryScreen(vm: FmViewModel) {
                 }
 
                 else -> LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(104.dp),
                     contentPadding = PaddingValues(12.dp, 12.dp, 12.dp, 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

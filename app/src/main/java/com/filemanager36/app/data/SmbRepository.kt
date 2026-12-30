@@ -11,13 +11,16 @@ import com.hierynomus.smbj.connection.Connection
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.filemanager36.app.util.SafeName
+import com.hierynomus.msdtyp.FileTime
+import com.hierynomus.msfscc.fileinformation.FileBasicInformation
 import com.rapid7.client.dcerpc.mssrvs.ServerService
 import com.rapid7.client.dcerpc.transport.SMBTransportFactories
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.IOException
 import java.util.EnumSet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Accès aux lecteurs réseau LAN via SMB / CIFS (partages Windows, NAS, Samba…).
@@ -39,11 +42,13 @@ class SmbRepository {
     private var session: Session? = null
     private var diskShare: DiskShare? = null
 
-    var connectedServer: SmbServer? = null
-        private set
-
-    var openShareName: String? = null
-        private set
+    /**
+     * Numéro de la dernière tentative de connexion. Une tentative abandonnée finit par échouer,
+     * douze secondes plus tard : elle ne doit pas fermer la session ouverte entre-temps ailleurs.
+     */
+    private val attempts = AtomicInteger()
+    /** De même pour les partages : voir [openShare]. */
+    private var openings = 0
 
     /** Session ouverte sur la machine, avec ou sans partage sélectionné. */
     val isSessionOpen: Boolean get() = session != null && connection?.isConnected == true
@@ -75,21 +80,30 @@ class SmbRepository {
     /** Ouvre une session sur la machine : aucun partage n'est encore sélectionné. */
     fun connect(server: SmbServer): Result<Unit> = runCatching {
         disconnect()
+        val mine = attempts.incrementAndGet()
         val c = SMBClient(buildConfig())
-        val conn = c.connect(server.host, server.port)
-        val auth = if (server.username.isBlank()) {
-            AuthenticationContext.anonymous()
-        } else {
-            AuthenticationContext(
-                server.username,
-                server.password.toCharArray(),
-                server.domain.ifBlank { null }
-            )
+        try {
+            val conn = c.connect(server.host, server.port)
+            val auth = if (server.username.isBlank()) {
+                AuthenticationContext.anonymous()
+            } else {
+                AuthenticationContext(
+                    server.username,
+                    server.password.toCharArray(),
+                    server.domain.ifBlank { null }
+                )
+            }
+            val sess = conn.authenticate(auth)
+            synchronized(this) {
+                check(mine == attempts.get()) { "Connexion abandonnée" }
+                client = c; connection = conn; session = sess
+            }
+        } catch (e: Throwable) {
+            // La sienne, jamais celle d'une autre tentative.
+            runCatching { c.close() }
+            throw e
         }
-        val sess = conn.authenticate(auth)
-        client = c; connection = conn; session = sess
-        connectedServer = server
-    }.onFailure { disconnect() }
+    }
 
     /**
      * Dossiers partagés publiés par la machine.
@@ -125,27 +139,38 @@ class SmbRepository {
     /** Ouvre un partage pour naviguer dedans. */
     fun openShare(name: String): Result<Unit> = runCatching {
         val sess = session ?: error("Session non ouverte")
-        closeShare()
+        val mine = closeShare()
         val clean = name.trim { it <= ' ' || it == '\u0000' }.trim('\\', '/')
-        val share = sess.connectShare(clean) as? DiskShare
-            ?: error("« $clean » n'est pas un partage de fichiers")
-        diskShare = share
-        openShareName = name
-    }.onFailure { closeShare() }
+        val found = sess.connectShare(clean)
+        // Abandonnée sur une machine lente, puis arrivée après coup : elle prenait la place du
+        // partage ouvert entre-temps, ou le fermait.
+        val kept = found is DiskShare && synchronized(this) {
+            (mine == openings).also { if (it) diskShare = found }
+        }
+        if (!kept) {
+            runCatching { found.close() }
+            error(if (found is DiskShare) "Ouverture abandonnée" else "« $clean » n'est pas un partage de fichiers")
+        }
+    }
 
-    fun closeShare() {
-        runCatching { diskShare?.close() }
-        diskShare = null
-        openShareName = null
+    /** @return le numéro de l'ouverture qui peut suivre : voir [openShare]. */
+    fun closeShare(): Int {
+        // Oublié avant d'être fermé : la fermeture est un échange réseau, pendant lequel un autre
+        // partage peut s'ouvrir.
+        val (old, next) = synchronized(this) { (diskShare to ++openings).also { diskShare = null } }
+        runCatching { old?.close() }
+        return next
     }
 
     fun disconnect() {
         closeShare()
-        runCatching { session?.close() }
-        runCatching { connection?.close() }
-        runCatching { client?.close() }
-        session = null; connection = null; client = null
-        connectedServer = null
+        val (s, conn, c) = synchronized(this) {
+            attempts.incrementAndGet()
+            Triple(session, connection, client).also { session = null; connection = null; client = null }
+        }
+        runCatching { s?.close() }
+        runCatching { conn?.close() }
+        runCatching { c?.close() }
     }
 
     private fun norm(path: String): String =
@@ -179,83 +204,11 @@ class SmbRepository {
         return items
     }
 
-    fun download(remotePath: String, target: File, onProgress: (Long, Long) -> Unit = { _, _ -> }): Result<File> =
-        runCatching {
-            val share = diskShare ?: error("Aucun partage ouvert")
-            val remote = share.openFile(
-                norm(remotePath),
-                EnumSet.of(AccessMask.GENERIC_READ),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                null
-            )
-            val totalSize = runCatching { remote.fileInformation.standardInformation.endOfFile }.getOrDefault(0L)
-            target.parentFile?.mkdirs()
-            remote.use { rf ->
-                rf.inputStream.use { input ->
-                    FileOutputStream(target).use { out ->
-                        val buffer = ByteArray(128 * 1024)
-                        var copied = 0L
-                        while (true) {
-                            val r = input.read(buffer)
-                            if (r <= 0) break
-                            out.write(buffer, 0, r)
-                            copied += r
-                            onProgress(copied, totalSize)
-                        }
-                    }
-                }
-            }
-            target
-        }
-
-    fun upload(local: File, remoteDir: String, onProgress: (Long, Long) -> Unit = { _, _ -> }): Result<Unit> =
-        runCatching {
-            val share = diskShare ?: error("Aucun partage ouvert")
-            val remotePath = norm(if (remoteDir.isBlank()) local.name else "$remoteDir\\${local.name}")
-            val remote = share.openFile(
-                remotePath,
-                EnumSet.of(AccessMask.GENERIC_WRITE),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OVERWRITE_IF,
-                null
-            )
-            val totalSize = local.length()
-            remote.use { rf ->
-                rf.outputStream.use { out ->
-                    FileInputStream(local).use { input ->
-                        val buffer = ByteArray(128 * 1024)
-                        var copied = 0L
-                        while (true) {
-                            val r = input.read(buffer)
-                            if (r <= 0) break
-                            out.write(buffer, 0, r)
-                            copied += r
-                            onProgress(copied, totalSize)
-                        }
-                    }
-                }
-            }
-        }
-
-    fun uploadRecursive(local: File, remoteDir: String, onProgress: (String) -> Unit = {}): Result<Unit> =
-        runCatching {
-            if (local.isDirectory) {
-                val newDir = norm(if (remoteDir.isBlank()) local.name else "$remoteDir\\${local.name}")
-                mkdir(newDir)
-                local.listFiles()?.forEach { child ->
-                    uploadRecursive(child, newDir, onProgress).getOrThrow()
-                }
-            } else {
-                onProgress(local.name)
-                upload(local, remoteDir).getOrThrow()
-            }
-        }
+    private fun join(dir: String, name: String) = if (dir.isBlank()) name else "$dir\\$name"
 
     /**
-     * Récupère un fichier ou un dossier entier depuis le serveur.
+     * Récupère un fichier ou un dossier entier depuis le serveur, sous un nom libre : rien de ce
+     * qui est déjà sur le téléphone n'est remplacé.
      *
      * Les noms renvoyés par la machine distante sont **assainis avant d'être écrits sur
      * le disque** : `File(dossier, nom)` interprète les séparateurs, et un serveur
@@ -263,32 +216,154 @@ class SmbRepository {
      * faisait écrire hors du dossier choisi par l'utilisateur. La profondeur est bornée
      * pour la même raison qu'ailleurs dans le projet : un partage qui se contient
      * lui-même produirait une descente infinie.
+     *
+     * Un fichier refusé n'arrête pas les autres : le résultat dit combien il en manque.
      */
     fun downloadRecursive(
         remotePath: String,
         isDirectory: Boolean,
         targetDir: File,
-        // `depth` est placé avant `onProgress` pour que la lambda finale des appelants
-        // continue de désigner le rappel de progression.
-        depth: Int = 0,
+        isCancelled: () -> Boolean = { false },
         onProgress: (String) -> Unit = {}
     ): Result<Unit> = runCatching {
         val share = diskShare ?: error("Aucun partage ouvert")
-        if (depth > MAX_REMOTE_DEPTH) error("Arborescence distante trop profonde")
-        val leaf = SafeName.orDefault(norm(remotePath).substringAfterLast('\\'), "sans-nom")
-        if (isDirectory) {
-            val localDir = File(targetDir, leaf).apply { mkdirs() }
-            share.list(norm(remotePath))
-                .filter { it.fileName != "." && it.fileName != ".." }
-                .forEach { info ->
-                    val isDir = (info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
-                    downloadRecursive(
-                        "$remotePath\\${info.fileName}", isDir, localDir, depth + 1, onProgress
-                    ).getOrThrow()
-                }
-        } else {
+        val problems = mutableListOf<String>()
+        fetch(share, norm(remotePath), isDirectory, targetDir, 0, problems, isCancelled, onProgress)
+        FileOperations.throwIfMissing(problems)
+    }
+
+    private fun fetch(
+        share: DiskShare,
+        path: String,
+        isDirectory: Boolean,
+        targetDir: File,
+        depth: Int,
+        problems: MutableList<String>,
+        isCancelled: () -> Boolean,
+        onProgress: (String) -> Unit
+    ) {
+        if (isCancelled()) throw FileOperations.TransferCancelled()
+        if (depth > MAX_REMOTE_DEPTH) throw IOException("arborescence distante trop profonde")
+        val leaf = FileOperations.storableName(targetDir, SafeName.orDefault(path.substringAfterLast('\\'), "sans-nom"))
+        val target = FileOperations.uniqueTarget(targetDir, leaf)
+        if (!isDirectory) {
             onProgress(leaf)
-            download(remotePath, File(targetDir, leaf)).getOrThrow()
+            download(share, path, target, isCancelled)
+            return
+        }
+        if (!target.mkdirs()) throw IOException("dossier impossible à créer : $leaf")
+        for (info in share.list(path)) {
+            if (info.fileName == "." || info.fileName == "..") continue
+            val isDir = (info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
+            try {
+                fetch(share, join(path, info.fileName), isDir, target, depth + 1, problems, isCancelled, onProgress)
+            } catch (e: FileOperations.TransferCancelled) {
+                throw e
+            } catch (e: Exception) {
+                // Connexion perdue : chaque fichier restant attendrait son délai, pour rien.
+                if (!share.isConnected) throw e
+                problems += "${info.fileName} (${e.message})"
+            }
+        }
+    }
+
+    private fun download(share: DiskShare, path: String, target: File, isCancelled: () -> Boolean) {
+        share.openFile(
+            path,
+            EnumSet.of(AccessMask.GENERIC_READ),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OPEN,
+            null
+        ).use { remote ->
+            val info = runCatching { remote.fileInformation }.getOrNull()
+            val written = FileOperations.writeWhole(target) { out ->
+                val copied = remote.inputStream.use { FileOperations.pump(it, out, isCancelled) }
+                if (copied < (info?.standardInformation?.endOfFile ?: 0L)) throw IOException("transfert incomplet")
+            }
+            val date = runCatching { info?.basicInformation?.lastWriteTime?.toEpochMillis() }.getOrNull() ?: 0L
+            if (date > 0) written.setLastModified(date)
+        }
+    }
+
+    /**
+     * Envoie un fichier ou un dossier entier, sous un nom libre : « photo.jpg » déjà présent sur
+     * le serveur n'est pas remplacé, l'envoi s'appelle « photo (1).jpg ».
+     */
+    fun uploadRecursive(
+        local: File,
+        remoteDir: String,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (String) -> Unit = {}
+    ): Result<Unit> = runCatching {
+        val share = diskShare ?: error("Aucun partage ouvert")
+        val dir = norm(remoteDir)
+        val name = freeName(local.name) { n -> join(dir, n).let { share.fileExists(it) || share.folderExists(it) } }
+        val problems = mutableListOf<String>()
+        send(share, local, dir, name, problems, isCancelled, onProgress)
+        FileOperations.throwIfMissing(problems)
+    }
+
+    /** Sous la racine, les dossiers viennent d'être créés : aucun nom n'y est pris. */
+    private fun send(
+        share: DiskShare,
+        local: File,
+        dir: String,
+        name: String,
+        problems: MutableList<String>,
+        isCancelled: () -> Boolean,
+        onProgress: (String) -> Unit
+    ) {
+        if (isCancelled()) throw FileOperations.TransferCancelled()
+        if (!local.isDirectory) {
+            onProgress(local.name)
+            upload(share, local, dir, name, isCancelled)
+            return
+        }
+        val newDir = join(dir, name)
+        share.mkdir(newDir)
+        val children = local.listFiles() ?: throw IOException("dossier illisible : ${local.name}")
+        for (child in children) {
+            try {
+                send(share, child, newDir, child.name, problems, isCancelled, onProgress)
+            } catch (e: FileOperations.TransferCancelled) {
+                throw e
+            } catch (e: Exception) {
+                if (!share.isConnected) throw e
+                problems += "${child.name} (${e.message})"
+            }
+        }
+    }
+
+    private fun upload(share: DiskShare, local: File, dir: String, name: String, isCancelled: () -> Boolean) {
+        // Nom provisoire jusqu'au dernier octet : coupé en route, le fichier ne passe pas pour
+        // complet sur le serveur.
+        val part = if (name.length <= 240) "$name.incomplet" else "${Integer.toHexString(name.hashCode())}.incomplet"
+        share.openFile(
+            join(dir, part),
+            EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+            null,
+            SMB2ShareAccess.ALL,
+            SMB2CreateDisposition.FILE_OVERWRITE_IF,
+            null
+        ).use { remote ->
+            var complete = false
+            try {
+                remote.outputStream.use { out ->
+                    FileInputStream(local).use { FileOperations.pump(it, out, isCancelled) }
+                }
+                runCatching {
+                    val keep = FileBasicInformation.DONT_SET
+                    remote.setFileInformation(
+                        FileBasicInformation(keep, keep, FileTime.ofEpochMillis(local.lastModified()), keep, 0)
+                    )
+                }
+                // Sans second argument, `rename` refuse d'écraser.
+                remote.rename(join(dir, name))
+                complete = true
+            } finally {
+                if (!complete) runCatching { remote.deleteOnClose() }
+            }
         }
     }
 
@@ -330,7 +405,16 @@ class SmbRepository {
         }
     }
 
-    private companion object {
+    internal companion object {
+        /** « photo.jpg » → « photo (1).jpg », jusqu'à un nom que [taken] ne connaît pas. */
+        fun freeName(name: String, taken: (String) -> Boolean): String {
+            val base = name.substringBeforeLast('.', name)
+            val ext = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+            return generateSequence(0) { it + 1 }
+                .map { if (it == 0) name else "$base ($it)$ext" }
+                .first { !taken(it) }
+        }
+
         /** MS-SRVS : partage de fichiers ordinaire (les autres sont imprimante, IPC…). */
         const val STYPE_DISKTREE = 0x00
 

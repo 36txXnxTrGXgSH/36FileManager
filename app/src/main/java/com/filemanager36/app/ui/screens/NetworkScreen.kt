@@ -65,10 +65,14 @@ import androidx.compose.ui.unit.dp
 import com.filemanager36.app.data.ServerGuides
 import com.filemanager36.app.data.ServerOs
 import com.filemanager36.app.ui.FmViewModel
+import com.filemanager36.app.ui.components.CheckedMark
 import com.filemanager36.app.ui.components.ConfirmDialog
 import com.filemanager36.app.ui.components.EmptyState
+import com.filemanager36.app.ui.rememberListState
 import com.filemanager36.app.ui.components.FolderPickerDialog
 import com.filemanager36.app.ui.components.TextInputDialog
+import com.filemanager36.app.ui.components.checkedRow
+import com.filemanager36.app.ui.components.titleBarHeight
 import com.filemanager36.app.util.FileKinds
 import com.filemanager36.app.util.Formatters
 
@@ -126,6 +130,7 @@ fun NetworkScreen(vm: FmViewModel) {
                 title = "Renommer",
                 label = "Nouveau nom",
                 initial = name,
+                keepExtension = vm.smbEntries.none { it.name == name && it.isDirectory },
                 onDismiss = { renameDialog = false },
                 onConfirm = { vm.renameSmb(name, it); renameDialog = false }
             )
@@ -137,7 +142,8 @@ fun NetworkScreen(vm: FmViewModel) {
     if (deleteDialog) {
         ConfirmDialog(
             title = "Supprimer sur le lecteur réseau",
-            message = "Supprimer ${vm.smbSelected.size} élément(s) du serveur ?",
+            message = "Supprimer définitivement ${vm.smbSelected.size} élément(s) du serveur ? " +
+                "Les dossiers seront supprimés avec tout leur contenu.",
             confirmLabel = "Supprimer",
             destructive = true,
             onDismiss = { deleteDialog = false },
@@ -148,6 +154,7 @@ fun NetworkScreen(vm: FmViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
+                expandedHeight = titleBarHeight(),
                 navigationIcon = {
                     IconButton(onClick = { if (!vm.smbUp()) vm.goHome() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Retour")
@@ -158,7 +165,7 @@ fun NetworkScreen(vm: FmViewModel) {
                         Text(
                             when {
                                 vm.smbSelected.isNotEmpty() -> "${vm.smbSelected.size} sélectionné(s)"
-                                inShare -> vm.smbShareOpen.orEmpty()
+                                inShare -> vm.smbPath.substringAfterLast('\\').ifBlank { vm.smbShareOpen.orEmpty() }
                                 else -> vm.smbServerInUse?.label ?: "Lecteur réseau"
                             },
                             fontWeight = FontWeight.SemiBold,
@@ -313,9 +320,14 @@ fun NetworkScreen(vm: FmViewModel) {
                 }
 
                 // Niveau 2 : contenu du partage
+                vm.smbEntries.isEmpty() && vm.smbError != null ->
+                    EmptyState(Icons.Filled.WifiOff, "Dossier inaccessible", vm.smbError.orEmpty())
                 vm.smbEntries.isEmpty() -> EmptyState(Icons.Filled.Folder, "Dossier distant vide")
 
-                else -> LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+                else -> LazyColumn(
+                    state = rememberListState(vm.positions, "${vm.smbPlace}|${vm.sortField}|${vm.sortAscending}"),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
                     items(vm.smbEntries, key = { it.name }) { item ->
                         val selected = vm.smbSelected.contains(item.name)
                         Surface(
@@ -325,6 +337,7 @@ fun NetworkScreen(vm: FmViewModel) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
+                                    .checkedRow(selected)
                                     .combinedClickable(
                                         onClick = {
                                             if (vm.smbSelected.isNotEmpty()) vm.toggleSmbSelect(item.name)
@@ -352,6 +365,7 @@ fun NetworkScreen(vm: FmViewModel) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                if (selected) CheckedMark()
                             }
                         }
                     }
