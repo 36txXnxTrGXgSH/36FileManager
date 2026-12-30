@@ -76,8 +76,12 @@ class SecondeLectureTest {
         val refuses = (1..250).map { f("source/a/f%03d.txt".format(it), "x") }
         repeat(50) { f("source/z/bon$it.txt", "y") }
         val dest = dossier("dest")
-        // Sous Windows, un verrou exclusif rend la lecture impossible, comme un secteur abîmé.
-        val verrous = refuses.map { FileChannel.open(it.toPath(), StandardOpenOption.WRITE).also { c -> c.lock() } }
+        // Rendre la lecture impossible, comme sur un secteur abîmé : un verrou exclusif sous Windows,
+        // le droit de lire retiré ailleurs, où un verrou n'empêche rien.
+        val windows = File.separatorChar == '\\'
+        val verrous = if (!windows) emptyList() else
+            refuses.map { FileChannel.open(it.toPath(), StandardOpenOption.WRITE).also { c -> c.lock() } }
+        if (!windows) refuses.forEach { assertTrue(it.setReadable(false, false)) }
         val out = try { TreeCopier.run(listOf(src), dest, move = false) } finally { verrous.forEach { it.close() } }
         assertEquals("le reste du dossier n'a pas été tenté", 50, File(dest, "source/z").list().orEmpty().size)
         assertTrue(out.failed.single(), "249 autre(s)" in out.failed.single())
